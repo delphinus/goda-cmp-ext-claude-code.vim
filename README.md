@@ -27,9 +27,12 @@ WezTerm, tmux or the terminal of Neovim alike.
   opened in another pane with the environment of Claude Code (kitty's
   `launch --copy-env`) finds its session with it. The others follow, the most
   recently written first.
-- The tail of each transcript is read (`TailBytes`), and the words are kept
-  until the transcript changes. Thinking is not read, as it is not shown in
-  the conversation either.
+- Each transcript is read from the end until enough text is found
+  (`TextBytes`). Lines that carry no text (images, requests to the API,
+  attachments) are skipped without being counted, so a transcript full of
+  screenshots still gives its recent conversation. What is appended later is
+  read and added, not the whole tail again. Thinking is not read, as it is
+  not shown in the conversation either.
 - A word is a run of ASCII letters, digits, `_` and `-`, starting with a
   letter or a digit, as in
   [goda-cmp-ext-ripgrep.vim](https://github.com/delphinus/goda-cmp-ext-ripgrep.vim).
@@ -97,7 +100,8 @@ func main() {
 | Field | Default | Description |
 |---|---|---|
 | `ConfigDir` | `$CLAUDE_CONFIG_DIR`, or `"~/.claude"` | The configuration directory of Claude Code. |
-| `TailBytes` | `524288` (512 KiB) | How many bytes are read from the end of each transcript. |
+| `TextBytes` | `262144` (256 KiB) | How much text is kept from each transcript. Lines with no text are not counted. |
+| `ScanBytes` | `33554432` (32 MiB) | How far from the end a transcript is read to find `TextBytes` of the text, counted by reads of 1 MiB. |
 | `RelatedOnly` | `false` | Offer the words of the sessions related to the editor only. |
 | `ContextLines` | `2` | The lines shown above and below the word in the preview. |
 | `RelatedScoreOffset` | `0` | Added to the score of the words of the sessions related to the editor, by a post filter that sorts all the candidates together (`sorterglobal` of [goda-cmp-ext-fuzzy.vim](https://github.com/delphinus/goda-cmp-ext-fuzzy.vim) reads `ScoreOffset()` of the UserData). Without it, the order within this source is lost once the candidates are sorted by how well they match. |

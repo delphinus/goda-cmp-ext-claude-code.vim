@@ -42,6 +42,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -62,9 +64,16 @@ type Params struct {
 	// ConfigDir is the configuration directory of Claude Code (default
 	// $CLAUDE_CONFIG_DIR, or ~/.claude). "~" is expanded.
 	ConfigDir string
-	// TailBytes is how many bytes are read from the end of each transcript
-	// (default 512 KiB). The words are kept until the transcript changes.
-	TailBytes int
+	// TextBytes is how much text is kept from each transcript, in bytes
+	// (default 256 KiB): the transcript is read from the end until this much
+	// of the text is found. Lines that carry no text (images, requests to
+	// the API, attachments) are not counted. What is appended later is read
+	// and added, and the oldest text is dropped beyond this.
+	TextBytes int
+	// ScanBytes is how far from the end a transcript is read to find
+	// TextBytes of the text, in bytes (default 32 MiB), counted by reads of
+	// 1 MiB. It bounds the first read of a transcript full of images.
+	ScanBytes int64
 	// RelatedOnly offers the words of the sessions related to the editor
 	// only (an ancestor or a descendant of its process).
 	RelatedOnly bool
@@ -94,6 +103,9 @@ type Data struct {
 	Related bool
 
 	offset int
+	// src is the text the line belongs to: the text of the transcript read
+	// later may have lost its oldest lines.
+	src *transcript
 }
 
 // ScoreOffset is Params.RelatedScoreOffset for the words of a related
@@ -118,8 +130,11 @@ func New(p Params) cmp.Source {
 		p.ConfigDir = "~/.claude"
 	}
 	p.ConfigDir = expand(p.ConfigDir)
-	if p.TailBytes <= 0 {
-		p.TailBytes = 512 * 1024
+	if p.TextBytes <= 0 {
+		p.TextBytes = 256 * 1024
+	}
+	if p.ScanBytes <= 0 {
+		p.ScanBytes = 32 << 20
 	}
 	if p.ContextLines <= 0 {
 		p.ContextLines = 2
@@ -198,7 +213,7 @@ func (s *source) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (cmp.Ga
 		if err := ctx.Err(); err != nil {
 			return g, context.Cause(ctx)
 		}
-		t, err := s.cache.get(se.transcript, s.p.TailBytes)
+		t, err := s.cache.get(se.transcript, limits{text: s.p.TextBytes, scan: s.p.ScanBytes})
 		if err != nil {
 			continue
 		}
@@ -217,6 +232,7 @@ func (s *source) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (cmp.Ga
 					Line:       w.line,
 					Related:    se.related,
 					offset:     relatedOffset(se.related, s.p.RelatedScoreOffset),
+					src:        t,
 				},
 			})
 		}
@@ -413,7 +429,13 @@ type wordAt struct {
 type transcript struct {
 	size    int64
 	modTime time.Time
-	lines   []string
+	// consumed is the offset after the last complete line read. Claude Code
+	// only appends to a transcript, so the next read starts here.
+	consumed int64
+	// lines are the lines of the text, the oldest first, and textBytes their
+	// total length.
+	lines     []string
+	textBytes int
 
 	once  sync.Once
 	words []wordAt
@@ -444,53 +466,143 @@ func newTranscriptCache() *transcriptCache {
 	return &transcriptCache{m: map[string]*transcript{}}
 }
 
-// get returns the text of the transcript, read again when it has changed.
-func (c *transcriptCache) get(path string, tailBytes int) (*transcript, error) {
+// limits bounds how much of a transcript is kept and read.
+type limits struct {
+	// text is the length of the text to keep, in bytes.
+	text int
+	// scan is how far from the end a transcript is read, in bytes.
+	scan int64
+}
+
+// readChunk is the size of a read when a transcript is read backwards.
+var readChunk = 1 << 20
+
+// get returns the text of the transcript. What has been appended since the
+// last read is read and added; a transcript shorter than what was read
+// (another file) is read again.
+func (c *transcriptCache) get(path string, l limits) (*transcript, error) {
 	st, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
-	t, ok := c.m[path]
+	old, ok := c.m[path]
 	c.mu.Unlock()
-	if ok && t.size == st.Size() && t.modTime.Equal(st.ModTime()) {
-		return t, nil
+	if ok && old.size == st.Size() && old.modTime.Equal(st.ModTime()) {
+		return old, nil
 	}
-	data, err := readTail(path, st.Size(), tailBytes)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	t = &transcript{
-		size:    st.Size(),
-		modTime: st.ModTime(),
-		lines:   extract(data, st.Size() > int64(tailBytes)),
+	defer f.Close()
+	var t *transcript
+	if ok && st.Size() >= old.size {
+		t, err = appendTail(f, old, st.Size(), l)
+	} else {
+		t, err = readBackwards(f, st.Size(), l)
 	}
+	if err != nil {
+		return nil, err
+	}
+	t.size, t.modTime = st.Size(), st.ModTime()
 	c.mu.Lock()
 	c.m[path] = t
 	c.mu.Unlock()
 	return t, nil
 }
 
-// lookup returns the text of the transcript as last read.
-func (c *transcriptCache) lookup(path string) *transcript {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.m[path]
-}
-
-func readTail(path string, size int64, tailBytes int) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
+// appendTail returns a new transcript with the lines appended after
+// old.consumed, keeping the newest l.text bytes of the text.
+func appendTail(f *os.File, old *transcript, size int64, l limits) (*transcript, error) {
+	data := make([]byte, size-old.consumed)
+	if _, err := f.ReadAt(data, old.consumed); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	defer f.Close()
-	offset := max(size-int64(tailBytes), 0)
-	buf := make([]byte, size-offset)
-	n, err := f.ReadAt(buf, offset)
-	if err != nil && n < len(buf) {
-		return buf[:n], nil
+	// A line being written has no newline yet; read it next time.
+	end := bytes.LastIndexByte(data, '\n') + 1
+	t := &transcript{consumed: old.consumed + int64(end)}
+	t.lines = slices.Clone(old.lines)
+	t.textBytes = old.textBytes
+	for _, tl := range extract(data[:end]) {
+		t.lines = append(t.lines, tl)
+		t.textBytes += len(tl)
 	}
-	return buf, nil
+	// Drop the oldest lines beyond the limit.
+	drop := 0
+	for drop < len(t.lines)-1 && t.textBytes-len(t.lines[drop]) >= l.text {
+		t.textBytes -= len(t.lines[drop])
+		drop++
+	}
+	t.lines = t.lines[drop:]
+	return t, nil
+}
+
+// readBackwards reads a transcript from the end until l.text bytes of the
+// text are found, or l.scan bytes are read. Lines that carry no text (images,
+// requests to the API, attachments) are skipped without being counted.
+func readBackwards(f *os.File, size int64, l limits) (*transcript, error) {
+	var groups [][]string // the text of each line of the transcript, the newest first
+	text := 0
+	add := func(line []byte) {
+		if tl := extractLine(line); len(tl) > 0 {
+			groups = append(groups, tl)
+			for _, s := range tl {
+				text += len(s)
+			}
+		}
+	}
+	pos := size
+	var carry []byte // the head of a line whose start has not been read yet
+	consumed := int64(-1)
+	for pos > 0 && size-pos < l.scan && text < l.text {
+		n := min(int64(readChunk), pos)
+		buf := make([]byte, n, n+int64(len(carry)))
+		if _, err := f.ReadAt(buf, pos-n); err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		pos -= n
+		buf = append(buf, carry...)
+		carry = nil
+		if consumed < 0 {
+			// A line being written at the end has no newline yet; read it
+			// next time.
+			i := bytes.LastIndexByte(buf, '\n')
+			if i < 0 {
+				if pos > 0 {
+					carry = buf
+					continue
+				}
+				consumed = 0
+				break
+			}
+			consumed = pos + int64(i) + 1
+			buf = buf[:i+1]
+		}
+		// The first line of buf may lack its start, unless it is the start of
+		// the file.
+		first := 0
+		if pos > 0 {
+			first = bytes.IndexByte(buf, '\n') + 1
+			if first == 0 {
+				carry = buf
+				continue
+			}
+			carry = buf[:first-1]
+		}
+		lines := bytes.Split(buf[first:], []byte("\n"))
+		for i := len(lines) - 1; i >= 0 && text < l.text; i-- {
+			add(lines[i])
+		}
+	}
+	if pos == 0 && len(carry) > 0 && text < l.text {
+		add(carry)
+	}
+	t := &transcript{consumed: max(consumed, 0), textBytes: text}
+	for i := len(groups) - 1; i >= 0; i-- {
+		t.lines = append(t.lines, groups[i]...)
+	}
+	return t, nil
 }
 
 type entry struct {
@@ -512,33 +624,35 @@ var (
 	markerUser      = []byte(`"type":"user"`)
 )
 
-// extract returns the lines of the text shown in the conversation: the
-// messages, the inputs of the tools and their results. Thinking is left out,
-// as it is not shown either. When cut is true, the first line of data is a
-// part of a line and is skipped.
-func extract(data []byte, cut bool) []string {
-	var texts []string
-	for i, line := range bytes.Split(data, []byte("\n")) {
-		if i == 0 && cut {
-			continue
-		}
-		// Some lines carry the whole system prompt; look before decoding.
-		if !bytes.Contains(line, markerAssistant) && !bytes.Contains(line, markerUser) {
-			continue
-		}
-		var e entry
-		if json.Unmarshal(line, &e) != nil || e.Message == nil || (e.Type != "assistant" && e.Type != "user") {
-			continue
-		}
-		texts = appendContent(texts, e.Message.Content)
+// extractLine returns the lines of the text of a line of a transcript that
+// is shown in the conversation: the messages, the inputs of the tools and
+// their results. Thinking is left out, as it is not shown either, and so are
+// images.
+func extractLine(line []byte) []string {
+	// Some lines carry the whole system prompt; look before decoding.
+	if !bytes.Contains(line, markerAssistant) && !bytes.Contains(line, markerUser) {
+		return nil
+	}
+	var e entry
+	if json.Unmarshal(line, &e) != nil || e.Message == nil || (e.Type != "assistant" && e.Type != "user") {
+		return nil
 	}
 	var lines []string
-	for _, t := range texts {
+	for _, t := range appendContent(nil, e.Message.Content) {
 		for l := range strings.Lines(t) {
 			if l = strings.TrimRight(l, "\r\n"); strings.TrimSpace(l) != "" {
 				lines = append(lines, l)
 			}
 		}
+	}
+	return lines
+}
+
+// extract returns the lines of the text of the lines of a transcript.
+func extract(data []byte) []string {
+	var lines []string
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		lines = append(lines, extractLine(line)...)
 	}
 	return lines
 }
@@ -600,7 +714,7 @@ func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Pre
 	if !ok {
 		return cmp.Preview{}, nil
 	}
-	t := s.cache.lookup(d.Transcript)
+	t := d.src
 	if t == nil || d.Line >= len(t.lines) {
 		return cmp.Preview{}, nil
 	}

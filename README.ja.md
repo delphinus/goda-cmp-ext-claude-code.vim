@@ -10,7 +10,7 @@
 Claude Code は端末の代替スクリーンに描画するので、画面から流れた分はスクロールバックに残らない。端末のペインを読むソースでは、いま見えている分しか取れない。このソースはセッションの会話ログを読み、端末の機能は使わないので、kitty・WezTerm・tmux・Neovim のターミナルのどれでも同じように動く。
 
 - 動いているセッションはすべて読む。エディタと関わりのあるセッションを先に並べる。Neovim のプロセスの祖先 (`Ctrl-G` でプロンプトの外部エディタとして開いた Neovim) と子孫 (claudecode.nvim や claude-code.nvim のように Neovim のターミナルで起動した Claude Code) がそれに当たる。別のペインのエディタは、`g:goda_cmp_claude_code_pids` で自分のセッションのプロセスを伝えられる (後述)。`$CLAUDE_PID` のセッションも同じく扱う。Claude Code が起動するプロセスにはこれが入っているので、Claude Code の環境を受け継いで別のペインに開いたエディタ (kitty の `launch --copy-env`) は、これで自分のセッションが分かる。残りは、新しく書かれたものから並べる。
-- 会話ログは末尾だけを読み (`TailBytes`)、取り出した語は会話ログが変わるまで使い回す。thinking は会話の画面にも出ないので読まない。
+- 会話ログは、文が十分に集まるまで末尾から遡って読む (`TextBytes`)。文を持たない行 (画像・API の要求の記録・添付) は数えずに飛ばすので、スクリーンショットだらけの会話ログでも最近の会話を拾える。あとから書き足された分は、末尾を読み直さずにその分だけ読み足す。thinking は会話の画面にも出ないので読まない。
 - 語は、英字か数字で始まる ASCII の英数字・`_`・`-` の連なり。[goda-cmp-ext-ripgrep.vim](https://github.com/delphinus/goda-cmp-ext-ripgrep.vim) と同じ。`Neovimの設定` から出る候補は文全体ではなく `Neovim` になる。
 - プレビューには、その語の前後の行を、セッションの名前とディレクトリと一緒に出す。
 
@@ -62,7 +62,8 @@ func main() {
 | フィールド | 既定値 | 説明 |
 |---|---|---|
 | `ConfigDir` | `$CLAUDE_CONFIG_DIR`、無ければ `"~/.claude"` | Claude Code の設定ディレクトリ。 |
-| `TailBytes` | `524288` (512 KiB) | 各会話ログを末尾から何バイト読むか。 |
+| `TextBytes` | `262144` (256 KiB) | 各会話ログから集める文の量。文を持たない行は数えない。 |
+| `ScanBytes` | `33554432` (32 MiB) | `TextBytes` の文を集めるのに、会話ログを末尾から何バイトまで遡るか。1 MiB ずつ読むので、その単位で効く。 |
 | `RelatedOnly` | `false` | エディタと関わりのあるセッションの語だけを出す。 |
 | `ContextLines` | `2` | プレビューで、語の上下に出す行数。 |
 | `RelatedScoreOffset` | `0` | エディタと関わりのあるセッションの語に足すスコア。全ソースの候補をまとめて並べ直す後段のフィルタが使う ([goda-cmp-ext-fuzzy.vim](https://github.com/delphinus/goda-cmp-ext-fuzzy.vim) の `sorterglobal` は UserData の `ScoreOffset()` を読む)。0 のままだと、一致の良さで並べ直したときにこのソースの中の順番は失われる。 |

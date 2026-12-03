@@ -63,7 +63,7 @@ func conversation(t *testing.T) string {
 }
 
 func TestExtract(t *testing.T) {
-	got := extract([]byte(conversation(t)), false)
+	got := extract([]byte(conversation(t)))
 	want := []string{
 		"promptWord from the user",
 		"answerWord",
@@ -76,12 +76,98 @@ func TestExtract(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
+}
 
-	// The first line of a tail is a part of a line.
-	data := []byte(conversation(t))
-	i := strings.Index(string(data), "promptWord")
-	if got := extract(data[i:], true); slices.Contains(got, "promptWord from the user") || !slices.Contains(got, "answerWord") {
-		t.Errorf("cut: got %q", got)
+func openTemp(t *testing.T, text string) (*os.File, int64) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	write(t, path, text)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f, int64(len(text))
+}
+
+// blob is a line with no text, like an image or a request to the API.
+func blob(n int) map[string]any {
+	return map[string]any{"type": "api-request-blob", "content": strings.Repeat("z", n)}
+}
+
+func TestReadBackwards(t *testing.T) {
+	text := jsonl(t,
+		msg("user", "first message"),
+		blob(300),
+		msg("assistant", []any{map[string]any{"type": "text", "text": "second\nthird"}}),
+		blob(50),
+		msg("user", []any{map[string]any{"type": "tool_result", "content": []any{
+			map[string]any{"type": "image", "source": map[string]any{"data": strings.Repeat("i", 400)}},
+			map[string]any{"type": "text", "text": "fourth"},
+		}}}),
+	)
+	want := []string{"first message", "second", "third", "fourth"}
+	defer func(n int) { readChunk = n }(readChunk)
+	// Lines that cross the boundaries of the reads.
+	for _, chunk := range []int{1, 7, 64, 333, 1 << 20} {
+		readChunk = chunk
+		f, size := openTemp(t, text)
+		tr, err := readBackwards(f, size, limits{text: 1 << 20, scan: 1 << 30})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(tr.lines, want) || tr.consumed != size {
+			t.Errorf("chunk %d: got %q, consumed %d of %d", chunk, tr.lines, tr.consumed, size)
+		}
+		// A line being written at the end is left for the next read.
+		f, size = openTemp(t, text+`{"type":"user","mess`)
+		tr, _ = readBackwards(f, size, limits{text: 1 << 20, scan: 1 << 30})
+		if !slices.Equal(tr.lines, want) || tr.consumed != int64(len(text)) {
+			t.Errorf("chunk %d, partial: got %q, consumed %d", chunk, tr.lines, tr.consumed)
+		}
+	}
+
+	// Only the text is counted: the newest lines up to the limit.
+	readChunk = 1 << 20
+	f, size := openTemp(t, text)
+	tr, _ := readBackwards(f, size, limits{text: len("fourth") + 1, scan: 1 << 30})
+	if want := []string{"second", "third", "fourth"}; !slices.Equal(tr.lines, want) {
+		t.Errorf("text limit: got %q", tr.lines)
+	}
+	// Not further than the scan limit (counted by the reads).
+	readChunk = 64
+	tr, _ = readBackwards(f, size, limits{text: 1 << 20, scan: 600})
+	if slices.Contains(tr.lines, "first message") || !slices.Contains(tr.lines, "fourth") {
+		t.Errorf("scan limit: got %q", tr.lines)
+	}
+}
+
+func TestAppendTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	c := newTranscriptCache()
+	l := limits{text: len("aaaa") + len("bbbb"), scan: 1 << 30}
+	write(t, path, jsonl(t, msg("user", "aaaa"))+`{"type":"user","message":{"content":"bb`)
+	tr, err := c.get(path, l)
+	if err != nil || !slices.Equal(tr.lines, []string{"aaaa"}) {
+		t.Fatalf("got %q %v", tr.lines, err)
+	}
+	// The line being written is completed, and another is added: the
+	// oldest is dropped beyond the limit.
+	write(t, path, jsonl(t, msg("user", "aaaa"))+`{"type":"user","message":{"content":"bbbb"}}`+"\n"+jsonl(t, msg("user", "cccc")))
+	tr2, _ := c.get(path, l)
+	if !slices.Equal(tr2.lines, []string{"bbbb", "cccc"}) {
+		t.Errorf("got %q", tr2.lines)
+	}
+	// The earlier text is not changed, for the candidates that refer to it.
+	if !slices.Equal(tr.lines, []string{"aaaa"}) {
+		t.Errorf("earlier: got %q", tr.lines)
+	}
+	// Another file (shorter) is read again.
+	write(t, path, jsonl(t, msg("user", "dd")))
+	tr3, _ := c.get(path, l)
+	if !slices.Equal(tr3.lines, []string{"dd"}) {
+		t.Errorf("rewritten: got %q", tr3.lines)
 	}
 }
 
@@ -273,13 +359,14 @@ func TestGatherReadsAgain(t *testing.T) {
 	}
 }
 
-func TestTailBytes(t *testing.T) {
+func TestTextBytes(t *testing.T) {
 	dir, h := setup(t)
 	path := filepath.Join(dir, "projects", "-work-mine", "mine.jsonl")
-	write(t, path, jsonl(t, msg("user", "oldWord"), msg("user", strings.Repeat("padding ", 20)), msg("user", "newWord")))
-	g, _ := New(Params{ConfigDir: dir, RelatedOnly: true, TailBytes: 200}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
-	if got := words(g); slices.Contains(got, "oldWord") || !slices.Contains(got, "newWord") {
-		t.Errorf("got %q", got)
+	// The blob is not counted, so oldWord is kept with a small TextBytes.
+	write(t, path, jsonl(t, msg("user", "veryOldWord padding padding"), msg("user", "oldWord"), blob(10000), msg("user", "newWord")))
+	g, _ := New(Params{ConfigDir: dir, RelatedOnly: true, TextBytes: len("oldWord") + len("newWord")}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	if got, want := words(g), []string{"newWord", "oldWord"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
