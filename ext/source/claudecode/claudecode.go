@@ -776,15 +776,24 @@ func appendStrings(texts []string, v any) []string {
 }
 
 // previewWidth is the width of a line of the preview, in display cells. The
-// line of the word is cut around the word, the others at the end.
-const previewWidth = 100
+// line of the word is cut around the word, the others at the end. pum.vim
+// makes the preview window a third of the screen wide at most, and a long line
+// would take several of its few rows.
+const previewWidth = 60
+
+// renderCommand draws the preview with treesitter and conceals the markup
+// (lua/goda_cmp_claude_code/preview.lua). pum.vim runs it in the preview
+// window; without it, the ** and the ``` lines are shown as they are.
+const renderCommand = "lua pcall(function() require'goda_cmp_claude_code.preview'.render() end)"
 
 // now is time.Now, replaced in the tests.
 var now = time.Now
 
-// Preview shows the title of the conversation, where and when the word was
-// said and by whom, and the lines around it in the same message or the same
-// input or result of a tool.
+// Preview shows the title of the conversation, by whom and when the word was
+// said and where, in a line, and the lines around the word in the same
+// message or the same input or result of a tool. The preview window can be
+// a few rows high (half the screen at most in pum.vim), so the title takes a
+// line only.
 func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Preview, error) {
 	d, ok := a.Item.UserData.(Data)
 	if !ok {
@@ -795,21 +804,17 @@ func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Pre
 		return cmp.Preview{}, nil
 	}
 	o := t.origins[d.Line]
-	var meta []string
-	if d.Cwd != "" {
-		meta = append(meta, tildify(d.Cwd))
+	header := []string{"**" + escapeMarkdown(firstNonEmpty(t.title, d.Session)) + "**"}
+	if w := t.who(o); w != "" {
+		header = append(header, w)
 	}
 	if !o.time.IsZero() {
-		meta = append(meta, formatTime(o.time, now()))
+		header = append(header, formatTime(o.time, now()))
 	}
-	if w := t.who(o); w != "" {
-		meta = append(meta, w)
+	if d.Cwd != "" {
+		header = append(header, escapeMarkdown(tildify(d.Cwd)))
 	}
-	contents := []string{"**" + firstNonEmpty(t.title, d.Session) + "**"}
-	if len(meta) > 0 {
-		contents = append(contents, strings.Join(meta, " · "))
-	}
-	contents = append(contents, "", "```text")
+	contents := []string{strings.Join(header, " · "), "```text"}
 	from, to := d.Line, d.Line
 	for from > 0 && d.Line-from < s.p.ContextLines && t.origins[from-1] == o {
 		from--
@@ -827,8 +832,13 @@ func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Pre
 		}
 	}
 	contents = append(contents, "```")
-	return cmp.Preview{Kind: cmp.PreviewMarkdown, Contents: contents}, nil
+	return cmp.Preview{Kind: cmp.PreviewMarkdown, Contents: contents, Command: renderCommand}, nil
 }
+
+var markdownSpecial = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "`", "\\`", "[", `\[`, "]", `\]`, "<", `\<`)
+
+// escapeMarkdown escapes the characters that Markdown would take as markup.
+func escapeMarkdown(s string) string { return markdownSpecial.Replace(s) }
 
 // who tells who said the text from o: "You", "Claude", the input of a tool
 // or its result.

@@ -421,19 +421,25 @@ func TestPreview(t *testing.T) {
 			t.Fatalf("got %q", words(g))
 		}
 		p, err := s.(cmp.Previewer).Preview(context.Background(), nil, cmp.DoneArgs{Item: g.Items[i]})
-		if err != nil || p.Kind != cmp.PreviewMarkdown {
+		if err != nil || p.Kind != cmp.PreviewMarkdown || p.Command != renderCommand {
 			t.Fatal(p, err)
 		}
 		return p.Contents
 	}
 	clock := time.Date(2026, 12, 3, 1, 2, 0, 0, time.UTC).Local().Format("15:04")
-	want := []string{"**Some work**", "/work/mine · " + clock + " · Claude", "", "```text", "b", "c", "targetWord", "d", "e", "```"}
+	want := []string{"**Some work** · Claude · " + clock + " · /work/mine", "```text", "b", "c", "targetWord", "d", "e", "```"}
 	if got := preview("targetWord"); !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	// The lines of another message are left out.
-	if got := preview("after"); !slices.Equal(got[3:], []string{"```text", "after", "```"}) {
+	if got := preview("after"); !slices.Equal(got[1:], []string{"```text", "after", "```"}) {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestEscapeMarkdown(t *testing.T) {
+	if got, want := escapeMarkdown("a*b_c`d[e]<f>\\"), `a\*b\_c\`+"`"+`d\[e\]\<f>\\`; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 

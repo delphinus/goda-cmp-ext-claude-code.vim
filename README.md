@@ -41,7 +41,9 @@ WezTerm, tmux or the terminal of Neovim alike.
   directory, when the word was said and by whom (you, Claude, or the input
   or the result of which tool), and the lines around the word. They are
   taken from the same message (the same input or result of a tool) only. A
-  long line is cut around the word.
+  long line is cut around the word. In the preview window of pum.vim, the
+  Lua bundled with the plugin draws it with treesitter and conceals the
+  markup (`**` and the ` ``` ` lines).
 
 ## How the sessions are found
 
