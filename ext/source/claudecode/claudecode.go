@@ -117,6 +117,8 @@ func (d Data) ScoreOffset() int { return d.offset }
 type source struct {
 	p     Params
 	cache *transcriptCache
+	// preloaded is closed when the transcripts read at the start are read.
+	preloaded chan struct{}
 
 	pidOnce sync.Once
 	pid     int
@@ -140,7 +142,57 @@ func New(p Params) cmp.Source {
 	if p.ContextLines <= 0 {
 		p.ContextLines = 2
 	}
-	return &source{p: p, cache: newTranscriptCache()}
+	s := &source{p: p, cache: newTranscriptCache(), preloaded: make(chan struct{})}
+	go s.preload()
+	return s
+}
+
+// readers is how many transcripts are read at once.
+const readers = 4
+
+// preload reads the transcripts of the running sessions in the background
+// when the source is made, as the editor starts. The first read of a large
+// transcript takes a while, and an editor opened to write a prompt (Ctrl-G,
+// editprompt) starts each time: without it, the read would begin with the
+// first word typed. With RelatedOnly, which sessions to read is not known
+// yet, and nothing is read.
+func (s *source) preload() {
+	defer close(s.preloaded)
+	if s.p.RelatedOnly {
+		return
+	}
+	s.read(context.Background(), findSessions(s.p.ConfigDir))
+}
+
+// read returns the transcripts of sessions, read and split into words at once
+// by a few readers.
+// The transcript of a session that cannot be read is nil.
+func (s *source) read(ctx context.Context, sessions []session) []*transcript {
+	ts := make([]*transcript, len(sessions))
+	sem := make(chan struct{}, readers)
+	var wg sync.WaitGroup
+	for i, se := range sessions {
+		if s.p.RelatedOnly && !se.related {
+			continue
+		}
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			if t, err := s.cache.get(se.transcript, limits{text: s.p.TextBytes, scan: s.p.ScanBytes}); err == nil {
+				t.wordList() // split the words here, at once too
+				ts[i] = t
+			}
+		})
+	}
+	wg.Wait()
+	return ts
 }
 
 func (*source) Name() string { return "claude_code" }
@@ -206,16 +258,20 @@ func (s *source) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (cmp.Ga
 	s.markRelated(ctx, h, sessions)
 	sortSessions(sessions)
 
+	// The transcripts being read at the start are read once.
+	select {
+	case <-s.preloaded:
+	case <-ctx.Done():
+		return g, context.Cause(ctx)
+	}
+	ts := s.read(ctx, sessions)
+	if err := ctx.Err(); err != nil {
+		return g, context.Cause(ctx)
+	}
 	seen := map[string]bool{}
-	for _, se := range sessions {
-		if s.p.RelatedOnly && !se.related {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return g, context.Cause(ctx)
-		}
-		t, err := s.cache.get(se.transcript, limits{text: s.p.TextBytes, scan: s.p.ScanBytes})
-		if err != nil {
+	for i, se := range sessions {
+		t := ts[i]
+		if t == nil {
 			continue
 		}
 		for _, w := range t.wordList() {

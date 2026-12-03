@@ -31,7 +31,10 @@ WezTerm, tmux or the terminal of Neovim alike.
   (`TextBytes`). Lines that carry no text (images, requests to the API,
   attachments) are skipped without being counted, so a transcript full of
   screenshots still gives its recent conversation. What is appended later is
-  read and added, not the whole tail again. Thinking is not read, as it is
+  read and added, not the whole tail again. The transcripts are read in the
+  background as soon as the source is made, when the editor starts (except
+  with `RelatedOnly`): an editor started each time to write a prompt
+  (`Ctrl-G`, editprompt) has read them by the time you type. Thinking is not read, as it is
   not shown in the conversation either.
 - A word is a run of ASCII letters, digits, `_` and `-`, starting with a
   letter or a digit, as in
