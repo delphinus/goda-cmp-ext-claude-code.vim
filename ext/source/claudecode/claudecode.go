@@ -71,6 +71,12 @@ type Params struct {
 	// ContextLines is the number of lines shown above and below the word in
 	// the preview (default 2).
 	ContextLines int
+	// RelatedScoreOffset is added to the score of the words of the sessions
+	// related to the editor by a post filter that sorts the candidates of all
+	// the sources together, such as sorterglobal of goda-cmp-ext-fuzzy.vim
+	// (Data has ScoreOffset). Default 0: the order within this source is lost
+	// once the candidates are sorted by how well they match.
+	RelatedScoreOffset int
 }
 
 // Data is the UserData of a candidate: where the word was found.
@@ -84,7 +90,16 @@ type Data struct {
 	// Line is the index of the line of the text where the word was found,
 	// in the text the source took from the transcript.
 	Line int
+	// Related is true when the session is related to the editor.
+	Related bool
+
+	offset int
 }
+
+// ScoreOffset is Params.RelatedScoreOffset for the words of a related
+// session, and 0 for the others. sorterglobal of goda-cmp-ext-fuzzy.vim adds
+// it to the score.
+func (d Data) ScoreOffset() int { return d.offset }
 
 type source struct {
 	p     Params
@@ -200,6 +215,8 @@ func (s *source) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (cmp.Ga
 					Cwd:        se.cwd,
 					Transcript: se.transcript,
 					Line:       w.line,
+					Related:    se.related,
+					offset:     relatedOffset(se.related, s.p.RelatedScoreOffset),
 				},
 			})
 		}
@@ -273,6 +290,13 @@ func ancestors(ctx context.Context, pid int) map[int]bool {
 		pid = ppid
 	}
 	return r
+}
+
+func relatedOffset(related bool, offset int) int {
+	if related {
+		return offset
+	}
+	return 0
 }
 
 func toInt(v any) int {

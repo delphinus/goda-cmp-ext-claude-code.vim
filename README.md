@@ -100,6 +100,7 @@ func main() {
 | `TailBytes` | `524288` (512 KiB) | How many bytes are read from the end of each transcript. |
 | `RelatedOnly` | `false` | Offer the words of the sessions related to the editor only. |
 | `ContextLines` | `2` | The lines shown above and below the word in the preview. |
+| `RelatedScoreOffset` | `0` | Added to the score of the words of the sessions related to the editor, by a post filter that sorts all the candidates together (`sorterglobal` of [goda-cmp-ext-fuzzy.vim](https://github.com/delphinus/goda-cmp-ext-fuzzy.vim) reads `ScoreOffset()` of the UserData). Without it, the order within this source is lost once the candidates are sorted by how well they match. |
 
 ### The sessions of an editor in another pane
 

@@ -65,6 +65,7 @@ func main() {
 | `TailBytes` | `524288` (512 KiB) | 各会話ログを末尾から何バイト読むか。 |
 | `RelatedOnly` | `false` | エディタと関わりのあるセッションの語だけを出す。 |
 | `ContextLines` | `2` | プレビューで、語の上下に出す行数。 |
+| `RelatedScoreOffset` | `0` | エディタと関わりのあるセッションの語に足すスコア。全ソースの候補をまとめて並べ直す後段のフィルタが使う ([goda-cmp-ext-fuzzy.vim](https://github.com/delphinus/goda-cmp-ext-fuzzy.vim) の `sorterglobal` は UserData の `ScoreOffset()` を読む)。0 のままだと、一致の良さで並べ直したときにこのソースの中の順番は失われる。 |
 
 ### 別のペインのエディタのセッション
 

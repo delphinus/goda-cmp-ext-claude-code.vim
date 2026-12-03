@@ -3,6 +3,7 @@ package claudecode
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -225,6 +226,31 @@ func TestGather(t *testing.T) {
 	g, err = New(Params{ConfigDir: t.TempDir()}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
 	if err != nil || len(g.Items) != 0 {
 		t.Errorf("empty: %v %q", err, words(g))
+	}
+}
+
+func TestScoreOffset(t *testing.T) {
+	dir, h := setup(t)
+	type offsetter interface{ ScoreOffset() int }
+	g, _ := New(Params{ConfigDir: dir, RelatedScoreOffset: 10}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	got := map[string]int{}
+	for _, it := range g.Items {
+		d := it.UserData.(Data)
+		got[it.Word] = it.UserData.(offsetter).ScoreOffset()
+		if d.Related != (got[it.Word] == 10) {
+			t.Errorf("%s: related %v, offset %d", it.Word, d.Related, got[it.Word])
+		}
+	}
+	want := map[string]int{"relatedWord": 10, "sharedWord": 10, "otherWord": 0}
+	if !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	// 0 by default.
+	g, _ = New(Params{ConfigDir: dir}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	for _, it := range g.Items {
+		if o := it.UserData.(offsetter).ScoreOffset(); o != 0 {
+			t.Errorf("%s: %d", it.Word, o)
+		}
 	}
 }
 
