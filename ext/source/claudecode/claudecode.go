@@ -27,7 +27,11 @@
 // descendant of it (Claude Code started in the terminal of Neovim). An editor
 // in another pane can name the processes of its sessions in the Vim variable
 // g:goda_cmp_claude_code_pids (a list of pids): they and their descendants
-// are related too. The others follow, the most recently written first.
+// are related too. So is the session in $CLAUDE_PID, which Claude Code sets
+// for the processes it starts: an editor of the prompt opened in another pane
+// with the environment of Claude Code (kitty's launch --copy-env) is neither
+// an ancestor nor a descendant of it. The others follow, the most recently
+// written first.
 //
 // The parent of a process is read from the kernel (sysctl on macOS, /proc on
 // Linux), or from `ps -o ppid= -p <pid>` on the other systems of Unix. On
@@ -42,6 +46,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -221,6 +226,9 @@ func (s *source) markRelated(ctx context.Context, h sdk.Host, sessions []session
 	roots := map[int]bool{}
 	if s.pid > 0 {
 		roots[s.pid] = true
+	}
+	if pid, err := strconv.Atoi(os.Getenv("CLAUDE_PID")); err == nil && pid > 0 {
+		roots[pid] = true
 	}
 	if v, err := h.Eval(ctx, "get(g:, '"+PidsVar+"', [])"); err == nil {
 		if l, ok := v.([]any); ok {

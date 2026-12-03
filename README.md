@@ -22,7 +22,10 @@ WezTerm, tmux or the terminal of Neovim alike.
   the prompt with `Ctrl-G`) and a descendant of it (Claude Code started in
   the terminal of Neovim, as claudecode.nvim and claude-code.nvim do). An
   editor in another pane can name the processes of its sessions in
-  `g:goda_cmp_claude_code_pids` (see below). The others follow, the most
+  `g:goda_cmp_claude_code_pids` (see below). So is the session in
+  `$CLAUDE_PID`, which Claude Code sets for the processes it starts: an editor
+  opened in another pane with the environment of Claude Code (kitty's
+  `launch --copy-env`) finds its session with it. The others follow, the most
   recently written first.
 - The tail of each transcript is read (`TailBytes`), and the words are kept
   until the transcript changes. Thinking is not read, as it is not shown in

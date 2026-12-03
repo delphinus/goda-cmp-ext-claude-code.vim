@@ -208,6 +208,14 @@ func TestGather(t *testing.T) {
 		t.Errorf("pids, related only: got %q, want %q", got, want)
 	}
 
+	// So does $CLAUDE_PID.
+	t.Setenv("CLAUDE_PID", "1")
+	g, _ = New(Params{ConfigDir: dir, RelatedOnly: true}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	if got, want := words(g), []string{"otherWord", "sharedWord", "relatedWord"}; !slices.Equal(got, want) {
+		t.Errorf("CLAUDE_PID: got %q, want %q", got, want)
+	}
+	t.Setenv("CLAUDE_PID", "")
+
 	g, _ = New(Params{ConfigDir: dir, RelatedOnly: true}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
 	if got, want := words(g), []string{"relatedWord", "sharedWord"}; !slices.Equal(got, want) {
 		t.Errorf("related only: got %q, want %q", got, want)

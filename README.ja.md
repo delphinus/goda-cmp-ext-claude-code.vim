@@ -9,7 +9,7 @@
 
 Claude Code は端末の代替スクリーンに描画するので、画面から流れた分はスクロールバックに残らない。端末のペインを読むソースでは、いま見えている分しか取れない。このソースはセッションの会話ログを読み、端末の機能は使わないので、kitty・WezTerm・tmux・Neovim のターミナルのどれでも同じように動く。
 
-- 動いているセッションはすべて読む。エディタと関わりのあるセッションを先に並べる。Neovim のプロセスの祖先 (`Ctrl-G` でプロンプトの外部エディタとして開いた Neovim) と子孫 (claudecode.nvim や claude-code.nvim のように Neovim のターミナルで起動した Claude Code) がそれに当たる。別のペインのエディタは、`g:goda_cmp_claude_code_pids` で自分のセッションのプロセスを伝えられる (後述)。残りは、新しく書かれたものから並べる。
+- 動いているセッションはすべて読む。エディタと関わりのあるセッションを先に並べる。Neovim のプロセスの祖先 (`Ctrl-G` でプロンプトの外部エディタとして開いた Neovim) と子孫 (claudecode.nvim や claude-code.nvim のように Neovim のターミナルで起動した Claude Code) がそれに当たる。別のペインのエディタは、`g:goda_cmp_claude_code_pids` で自分のセッションのプロセスを伝えられる (後述)。`$CLAUDE_PID` のセッションも同じく扱う。Claude Code が起動するプロセスにはこれが入っているので、Claude Code の環境を受け継いで別のペインに開いたエディタ (kitty の `launch --copy-env`) は、これで自分のセッションが分かる。残りは、新しく書かれたものから並べる。
 - 会話ログは末尾だけを読み (`TailBytes`)、取り出した語は会話ログが変わるまで使い回す。thinking は会話の画面にも出ないので読まない。
 - 語は、英字か数字で始まる ASCII の英数字・`_`・`-` の連なり。[goda-cmp-ext-ripgrep.vim](https://github.com/delphinus/goda-cmp-ext-ripgrep.vim) と同じ。`Neovimの設定` から出る候補は文全体ではなく `Neovim` になる。
 - プレビューには、その語の前後の行を、セッションの名前とディレクトリと一緒に出す。
