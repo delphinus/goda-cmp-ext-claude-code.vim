@@ -1,0 +1,633 @@
+// Package claudecode is a source "claude_code" for goda-cmp.vim that
+// completes the words of the Claude Code conversations running on the
+// machine: the messages, the inputs of the tools and their results.
+//
+// Claude Code draws on the alternate screen of the terminal, so what has
+// scrolled off is not in the scrollback, and a source reading the panes of
+// the terminal sees the visible part only. This source reads the
+// transcripts instead. It uses no feature of a terminal, so it works in any
+// terminal and in the terminal of Neovim itself.
+//
+// A running session of Claude Code writes sessions/<pid>.json under its
+// configuration directory ($CLAUDE_CONFIG_DIR, or ~/.claude), with the id of
+// the session and its working directory. The transcript is
+// projects/<project>/<session id>.jsonl, where <project> is the working
+// directory with every character but ASCII letters and digits replaced by -.
+// Neither is a documented interface of Claude Code: when they cannot be
+// read, the source answers nothing.
+//
+// A word is a run of ASCII letters, digits, _ and -, starting with a letter
+// or a digit, as in goda-cmp-ext-ripgrep.vim. The conversations are often in
+// a language that puts no space between words, and a word boundary of
+// Unicode would take a whole sentence as one word: the candidate from
+// 「Neovimの設定」 is Neovim. A trailing - is not a part of a word.
+//
+// The sessions related to the editor come first: an ancestor of the process
+// of the editor (Neovim opened as the external editor of the prompt) and a
+// descendant of it (Claude Code started in the terminal of Neovim). The
+// others follow, the most recently written first.
+package claudecode
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Shougo/goda-cmp.vim/cmp"
+	"github.com/Shougo/goda.vim/sdk"
+)
+
+// Params configures the source. The zero value of each field is replaced by
+// its default.
+type Params struct {
+	// ConfigDir is the configuration directory of Claude Code (default
+	// $CLAUDE_CONFIG_DIR, or ~/.claude). "~" is expanded.
+	ConfigDir string
+	// TailBytes is how many bytes are read from the end of each transcript
+	// (default 512 KiB). The words are kept until the transcript changes.
+	TailBytes int
+	// RelatedOnly offers the words of the sessions related to the editor
+	// only (an ancestor or a descendant of its process).
+	RelatedOnly bool
+	// ContextLines is the number of lines shown above and below the word in
+	// the preview (default 2).
+	ContextLines int
+}
+
+// Data is the UserData of a candidate: where the word was found.
+type Data struct {
+	// Session is the name of the session (its title), or its id.
+	Session string
+	// Cwd is the working directory of the session.
+	Cwd string
+	// Transcript is the path of the transcript.
+	Transcript string
+	// Line is the index of the line of the text where the word was found,
+	// in the text the source took from the transcript.
+	Line int
+}
+
+type source struct {
+	p     Params
+	cache *transcriptCache
+
+	pidOnce sync.Once
+	pid     int
+
+	// relatedMu guards isRelated: whether the process of a session is
+	// related to the editor. It does not change while the process lives,
+	// so ps runs only when a session not seen before appears.
+	relatedMu sync.Mutex
+	isRelated map[int]bool
+}
+
+// New returns the source "claude_code".
+func New(p Params) cmp.Source {
+	if p.ConfigDir == "" {
+		p.ConfigDir = os.Getenv("CLAUDE_CONFIG_DIR")
+	}
+	if p.ConfigDir == "" {
+		p.ConfigDir = "~/.claude"
+	}
+	p.ConfigDir = expand(p.ConfigDir)
+	if p.TailBytes <= 0 {
+		p.TailBytes = 512 * 1024
+	}
+	if p.ContextLines <= 0 {
+		p.ContextLines = 2
+	}
+	return &source{p: p, cache: newTranscriptCache(), isRelated: map[int]bool{}}
+}
+
+func (*source) Name() string { return "claude_code" }
+
+var (
+	wordBefore = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9_-]*$`)
+	wordRe     = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9_-]*`)
+)
+
+// prefixStart returns the byte offset in input where the word before the
+// cursor starts, or len(input) when there is none.
+func prefixStart(input string) int {
+	if loc := wordBefore.FindStringIndex(input); loc != nil {
+		return loc[0]
+	}
+	return len(input)
+}
+
+// CompletePosition is where the ASCII word before the cursor starts.
+func (*source) CompletePosition(_ context.Context, _ sdk.Host, c *cmp.Context) int {
+	if start := prefixStart(c.Input); start < len(c.Input) {
+		return start
+	}
+	return -1
+}
+
+// splitWords returns the ASCII words of a line, without a trailing -, and
+// longer than one byte.
+func splitWords(line string) []string {
+	var ws []string
+	for _, w := range wordRe.FindAllString(line, -1) {
+		if w = strings.TrimRight(w, "-"); len(w) > 1 {
+			ws = append(ws, w)
+		}
+	}
+	return ws
+}
+
+func expand(p string) string {
+	if home, _ := os.UserHomeDir(); home != "" && (p == "~" || strings.HasPrefix(p, "~/")) {
+		p = filepath.Join(home, p[1:])
+	}
+	return filepath.Clean(p)
+}
+
+// GatherStream emits the result of Gather once. As a StreamSource, the
+// source is not dropped from the completion when the first read of large
+// transcripts takes longer than hideTimeout.
+func (s *source) GatherStream(ctx context.Context, h sdk.Host, c *cmp.Context, emit func(cmp.Gathered) error) error {
+	g, err := s.Gather(ctx, h, c)
+	if err != nil {
+		return err
+	}
+	return emit(g)
+}
+
+func (s *source) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (cmp.Gathered, error) {
+	g := cmp.Gathered{Start: prefixStart(c.Input)}
+	sessions := findSessions(s.p.ConfigDir)
+	if len(sessions) == 0 {
+		return g, nil
+	}
+	s.markRelated(ctx, h, sessions)
+	sortSessions(sessions)
+
+	seen := map[string]bool{}
+	for _, se := range sessions {
+		if s.p.RelatedOnly && !se.related {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return g, context.Cause(ctx)
+		}
+		t, err := s.cache.get(se.transcript, s.p.TailBytes)
+		if err != nil {
+			continue
+		}
+		for _, w := range t.wordList() {
+			if seen[w.text] {
+				continue
+			}
+			seen[w.text] = true
+			g.Items = append(g.Items, cmp.Item{
+				Word: w.text,
+				Kind: "Text",
+				UserData: Data{
+					Session:    se.title(),
+					Cwd:        se.cwd,
+					Transcript: se.transcript,
+					Line:       w.line,
+				},
+			})
+		}
+	}
+	return g, nil
+}
+
+// markRelated sets session.related: whether the process of the session is
+// an ancestor or a descendant of the process of the editor.
+func (s *source) markRelated(ctx context.Context, h sdk.Host, sessions []session) {
+	s.pidOnce.Do(func() {
+		if v, err := h.Call(ctx, "getpid"); err == nil {
+			s.pid = toInt(v)
+		}
+	})
+	if s.pid <= 0 {
+		return
+	}
+	s.relatedMu.Lock()
+	defer s.relatedMu.Unlock()
+	unknown := slices.ContainsFunc(sessions, func(se session) bool {
+		_, ok := s.isRelated[se.pid]
+		return !ok
+	})
+	if unknown {
+		out, err := exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=").Output()
+		if err != nil {
+			return
+		}
+		r := relatives(parsePs(out), s.pid)
+		// Forget the processes that have ended: a pid may be used again.
+		clear(s.isRelated)
+		for _, se := range sessions {
+			s.isRelated[se.pid] = r[se.pid]
+		}
+	}
+	for i := range sessions {
+		sessions[i].related = s.isRelated[sessions[i].pid]
+	}
+}
+
+func toInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case uint64:
+		return int(n)
+	case float64:
+		return int(n)
+	}
+	return 0
+}
+
+// parsePs reads the output of `ps -axo pid=,ppid=` into a map from a pid to
+// its parent.
+func parsePs(out []byte) map[int]int {
+	parents := map[int]int{}
+	for line := range strings.Lines(string(out)) {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(f[0])
+		ppid, err2 := strconv.Atoi(f[1])
+		if err1 == nil && err2 == nil {
+			parents[pid] = ppid
+		}
+	}
+	return parents
+}
+
+// relatives returns the ancestors and the descendants of pid.
+func relatives(parents map[int]int, pid int) map[int]bool {
+	r := map[int]bool{}
+	for p := parents[pid]; p > 1 && !r[p]; p = parents[p] {
+		r[p] = true
+	}
+	children := map[int][]int{}
+	for c, p := range parents {
+		children[p] = append(children[p], c)
+	}
+	queue := slices.Clone(children[pid])
+	for len(queue) > 0 {
+		c := queue[0]
+		queue = queue[1:]
+		if r[c] || c == pid {
+			continue
+		}
+		r[c] = true
+		queue = append(queue, children[c]...)
+	}
+	return r
+}
+
+type session struct {
+	pid        int
+	id         string
+	cwd        string
+	name       string
+	transcript string
+	modTime    time.Time
+	related    bool
+}
+
+func (s session) title() string {
+	if s.name != "" {
+		return s.name
+	}
+	return s.id
+}
+
+// sortSessions puts the related sessions first, then the most recently
+// written transcripts.
+func sortSessions(ss []session) {
+	slices.SortStableFunc(ss, func(a, b session) int {
+		if a.related != b.related {
+			if a.related {
+				return -1
+			}
+			return 1
+		}
+		return b.modTime.Compare(a.modTime)
+	})
+}
+
+type sessionFile struct {
+	Pid       int    `json:"pid"`
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd"`
+	Name      string `json:"name"`
+}
+
+// findSessions returns the running sessions that have a transcript.
+func findSessions(configDir string) []session {
+	files, _ := filepath.Glob(filepath.Join(configDir, "sessions", "*.json"))
+	var ss []session
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var sf sessionFile
+		if json.Unmarshal(b, &sf) != nil || sf.Pid <= 0 || sf.SessionID == "" || !alive(sf.Pid) {
+			continue
+		}
+		path := findTranscript(configDir, sf.SessionID, sf.Cwd)
+		if path == "" {
+			continue
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		ss = append(ss, session{
+			pid:        sf.Pid,
+			id:         sf.SessionID,
+			cwd:        sf.Cwd,
+			name:       sf.Name,
+			transcript: path,
+			modTime:    st.ModTime(),
+		})
+	}
+	return ss
+}
+
+// alive reports whether the process exists. A session file of a process
+// that has ended may be left behind.
+func alive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+var notAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)
+
+// findTranscript returns the path of the transcript of the session, or ""
+// when there is none.
+func findTranscript(configDir, id, cwd string) string {
+	projects := filepath.Join(configDir, "projects")
+	name := id + ".jsonl"
+	if cwd != "" {
+		p := filepath.Join(projects, notAlnum.ReplaceAllString(cwd, "-"), name)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	// The session may have moved to another directory.
+	matches, _ := filepath.Glob(filepath.Join(projects, "*", name))
+	if len(matches) > 0 {
+		return matches[0]
+	}
+	return ""
+}
+
+type wordAt struct {
+	text string
+	line int
+}
+
+type transcript struct {
+	size    int64
+	modTime time.Time
+	lines   []string
+
+	once  sync.Once
+	words []wordAt
+}
+
+// wordList returns the words of the text, each once, the most recent first.
+func (t *transcript) wordList() []wordAt {
+	t.once.Do(func() {
+		seen := map[string]bool{}
+		for i := len(t.lines) - 1; i >= 0; i-- {
+			for _, w := range splitWords(t.lines[i]) {
+				if !seen[w] {
+					seen[w] = true
+					t.words = append(t.words, wordAt{text: w, line: i})
+				}
+			}
+		}
+	})
+	return t.words
+}
+
+type transcriptCache struct {
+	mu sync.Mutex
+	m  map[string]*transcript
+}
+
+func newTranscriptCache() *transcriptCache {
+	return &transcriptCache{m: map[string]*transcript{}}
+}
+
+// get returns the text of the transcript, read again when it has changed.
+func (c *transcriptCache) get(path string, tailBytes int) (*transcript, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	t, ok := c.m[path]
+	c.mu.Unlock()
+	if ok && t.size == st.Size() && t.modTime.Equal(st.ModTime()) {
+		return t, nil
+	}
+	data, err := readTail(path, st.Size(), tailBytes)
+	if err != nil {
+		return nil, err
+	}
+	t = &transcript{
+		size:    st.Size(),
+		modTime: st.ModTime(),
+		lines:   extract(data, st.Size() > int64(tailBytes)),
+	}
+	c.mu.Lock()
+	c.m[path] = t
+	c.mu.Unlock()
+	return t, nil
+}
+
+// lookup returns the text of the transcript as last read.
+func (c *transcriptCache) lookup(path string) *transcript {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.m[path]
+}
+
+func readTail(path string, size int64, tailBytes int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	offset := max(size-int64(tailBytes), 0)
+	buf := make([]byte, size-offset)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && n < len(buf) {
+		return buf[:n], nil
+	}
+	return buf, nil
+}
+
+type entry struct {
+	Type    string `json:"type"`
+	Message *struct {
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+type block struct {
+	Type    string          `json:"type"`
+	Text    string          `json:"text"`
+	Input   json.RawMessage `json:"input"`
+	Content json.RawMessage `json:"content"`
+}
+
+var (
+	markerAssistant = []byte(`"type":"assistant"`)
+	markerUser      = []byte(`"type":"user"`)
+)
+
+// extract returns the lines of the text shown in the conversation: the
+// messages, the inputs of the tools and their results. Thinking is left out,
+// as it is not shown either. When cut is true, the first line of data is a
+// part of a line and is skipped.
+func extract(data []byte, cut bool) []string {
+	var texts []string
+	for i, line := range bytes.Split(data, []byte("\n")) {
+		if i == 0 && cut {
+			continue
+		}
+		// Some lines carry the whole system prompt; look before decoding.
+		if !bytes.Contains(line, markerAssistant) && !bytes.Contains(line, markerUser) {
+			continue
+		}
+		var e entry
+		if json.Unmarshal(line, &e) != nil || e.Message == nil || (e.Type != "assistant" && e.Type != "user") {
+			continue
+		}
+		texts = appendContent(texts, e.Message.Content)
+	}
+	var lines []string
+	for _, t := range texts {
+		for l := range strings.Lines(t) {
+			if l = strings.TrimRight(l, "\r\n"); strings.TrimSpace(l) != "" {
+				lines = append(lines, l)
+			}
+		}
+	}
+	return lines
+}
+
+func appendContent(texts []string, raw json.RawMessage) []string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return append(texts, s)
+	}
+	var blocks []block
+	if json.Unmarshal(raw, &blocks) != nil {
+		return texts
+	}
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			texts = append(texts, b.Text)
+		case "tool_use":
+			var v any
+			if json.Unmarshal(b.Input, &v) == nil {
+				texts = appendStrings(texts, v)
+			}
+		case "tool_result":
+			texts = appendContent(texts, b.Content)
+		}
+	}
+	return texts
+}
+
+// appendStrings appends the strings in a decoded JSON value, such as the
+// command and the path in the input of a tool.
+func appendStrings(texts []string, v any) []string {
+	switch x := v.(type) {
+	case string:
+		texts = append(texts, x)
+	case []any:
+		for _, e := range x {
+			texts = appendStrings(texts, e)
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			texts = appendStrings(texts, x[k])
+		}
+	}
+	return texts
+}
+
+// maxPreviewLine cuts a long line of the preview.
+const maxPreviewLine = 500
+
+// Preview shows the lines around the place where the word was found.
+func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Preview, error) {
+	d, ok := a.Item.UserData.(Data)
+	if !ok {
+		return cmp.Preview{}, nil
+	}
+	t := s.cache.lookup(d.Transcript)
+	if t == nil || d.Line >= len(t.lines) {
+		return cmp.Preview{}, nil
+	}
+	header := "`" + d.Session + "`"
+	if d.Cwd != "" {
+		header += " " + tildify(d.Cwd)
+	}
+	contents := []string{header, "", "```"}
+	from := max(d.Line-s.p.ContextLines, 0)
+	to := min(d.Line+s.p.ContextLines, len(t.lines)-1)
+	for _, l := range t.lines[from : to+1] {
+		contents = append(contents, cut(l))
+	}
+	contents = append(contents, "```")
+	return cmp.Preview{Kind: cmp.PreviewMarkdown, Contents: contents}, nil
+}
+
+func tildify(p string) string {
+	if home, _ := os.UserHomeDir(); home != "" && (p == home || strings.HasPrefix(p, home+string(filepath.Separator))) {
+		return "~" + p[len(home):]
+	}
+	return p
+}
+
+func cut(l string) string {
+	if len(l) <= maxPreviewLine {
+		return l
+	}
+	n := maxPreviewLine
+	for n > 0 && !utf8.RuneStart(l[n]) {
+		n--
+	}
+	return l[:n] + "…"
+}
+
+var (
+	_ cmp.Source             = (*source)(nil)
+	_ cmp.StreamSource       = (*source)(nil)
+	_ cmp.CompletePositioner = (*source)(nil)
+	_ cmp.Previewer          = (*source)(nil)
+)

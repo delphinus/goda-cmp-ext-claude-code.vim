@@ -1,0 +1,271 @@
+package claudecode
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Shougo/goda-cmp.vim/cmp"
+	"github.com/Shougo/goda-cmp.vim/cmp/cmptest"
+)
+
+func write(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func jsonl(t *testing.T, entries ...any) string {
+	t.Helper()
+	var b strings.Builder
+	for _, e := range entries {
+		j, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(j)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func msg(typ string, content any) map[string]any {
+	return map[string]any{"type": typ, "message": map[string]any{"role": typ, "content": content}}
+}
+
+// conversation is a transcript with every kind of line the source meets.
+func conversation(t *testing.T) string {
+	return jsonl(t,
+		map[string]any{"type": "api-request-blob", "content": "systemPromptWord"},
+		msg("user", "promptWord from the user"),
+		msg("assistant", []any{map[string]any{"type": "thinking", "thinking": "thinkingWord"}}),
+		msg("assistant", []any{map[string]any{"type": "text", "text": "answerWord\nsecondLine"}}),
+		msg("assistant", []any{map[string]any{"type": "tool_use", "name": "Bash", "input": map[string]any{
+			"command":     "ls toolInputWord",
+			"description": "List files",
+		}}}),
+		msg("user", []any{map[string]any{"type": "tool_result", "content": "toolResultWord"}}),
+		msg("user", []any{map[string]any{"type": "tool_result", "content": []any{
+			map[string]any{"type": "text", "text": "blockResultWord"},
+			map[string]any{"type": "image", "source": "imageWord"},
+		}}}),
+	)
+}
+
+func TestExtract(t *testing.T) {
+	got := extract([]byte(conversation(t)), false)
+	want := []string{
+		"promptWord from the user",
+		"answerWord",
+		"secondLine",
+		"ls toolInputWord",
+		"List files",
+		"toolResultWord",
+		"blockResultWord",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+
+	// The first line of a tail is a part of a line.
+	data := []byte(conversation(t))
+	i := strings.Index(string(data), "promptWord")
+	if got := extract(data[i:], true); slices.Contains(got, "promptWord from the user") || !slices.Contains(got, "answerWord") {
+		t.Errorf("cut: got %q", got)
+	}
+}
+
+func TestRelatives(t *testing.T) {
+	// 1 ← 10 ← 20 (the editor) ← 30 ← 40, and 10 ← 21 (a sibling).
+	parents := parsePs([]byte("  1 0\n 10 1\n 20 10\n 30 20\n 40 30\n 21 10\nbad line\n"))
+	got := relatives(parents, 20)
+	for _, pid := range []int{10, 30, 40} {
+		if !got[pid] {
+			t.Errorf("%d is not related: %v", pid, got)
+		}
+	}
+	for _, pid := range []int{1, 20, 21} {
+		if got[pid] {
+			t.Errorf("%d is related: %v", pid, got)
+		}
+	}
+}
+
+func TestFindTranscript(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "projects", "-Users-me-my-project", "abc.jsonl")
+	write(t, path, "")
+	if got := findTranscript(dir, "abc", "/Users/me/my.project"); got != path {
+		t.Errorf("got %q", got)
+	}
+	// The session moved to another directory.
+	if got := findTranscript(dir, "abc", "/elsewhere"); got != path {
+		t.Errorf("moved: got %q", got)
+	}
+	if got := findTranscript(dir, "none", "/Users/me/my.project"); got != "" {
+		t.Errorf("none: got %q", got)
+	}
+}
+
+// setup writes two running sessions: one of this process (a descendant of
+// the editor, whose pid is the parent of this process) and one of pid 1
+// (unrelated), and one of a process that has ended.
+func setup(t *testing.T) (string, *cmptest.Host) {
+	t.Helper()
+	dir := t.TempDir()
+	session := func(pid int, id, cwd, text string, mod time.Time) {
+		write(t, filepath.Join(dir, "sessions", id+".json"), string(must(json.Marshal(map[string]any{
+			"pid": pid, "sessionId": id, "cwd": cwd, "name": "session " + id,
+		}))))
+		path := filepath.Join(dir, "projects", notAlnum.ReplaceAllString(cwd, "-"), id+".jsonl")
+		write(t, path, text)
+		if err := os.Chtimes(path, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	// The unrelated one is newer, but the related one comes first.
+	session(os.Getpid(), "mine", "/work/mine", jsonl(t, msg("user", "relatedWord sharedWord")), now.Add(-time.Hour))
+	session(1, "other", "/work/other", jsonl(t, msg("user", "otherWord sharedWord")), now)
+	session(1<<22+12345, "ended", "/work/ended", jsonl(t, msg("user", "endedWord")), now)
+	h := &cmptest.Host{Funcs: map[string]func(...any) (any, error){
+		"getpid": func(...any) (any, error) { return int64(os.Getppid()), nil },
+	}}
+	return dir, h
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func words(g cmp.Gathered) []string {
+	var out []string
+	for _, it := range g.Items {
+		out = append(out, it.Word)
+	}
+	return out
+}
+
+func TestGather(t *testing.T) {
+	dir, h := setup(t)
+	s := New(Params{ConfigDir: dir})
+	g, err := s.Gather(context.Background(), h, &cmp.Context{Input: "see rel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Start != len("see ") {
+		t.Errorf("start: %d", g.Start)
+	}
+	// Each word once, the related session first, the ended one left out.
+	want := []string{"relatedWord", "sharedWord", "otherWord"}
+	if got := words(g); !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if d := g.Items[2].UserData.(Data); d.Session != "session other" || d.Cwd != "/work/other" {
+		t.Errorf("data: %+v", d)
+	}
+
+	g, _ = New(Params{ConfigDir: dir, RelatedOnly: true}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	if got, want := words(g), []string{"relatedWord", "sharedWord"}; !slices.Equal(got, want) {
+		t.Errorf("related only: got %q, want %q", got, want)
+	}
+
+	// Nothing to read.
+	g, err = New(Params{ConfigDir: t.TempDir()}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	if err != nil || len(g.Items) != 0 {
+		t.Errorf("empty: %v %q", err, words(g))
+	}
+}
+
+func TestGatherReadsAgain(t *testing.T) {
+	dir, h := setup(t)
+	s := New(Params{ConfigDir: dir, RelatedOnly: true})
+	if _, err := s.Gather(context.Background(), h, &cmp.Context{Input: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "projects", "-work-mine", "mine.jsonl")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(jsonl(t, msg("assistant", []any{map[string]any{"type": "text", "text": "newWord"}})))
+	f.Close()
+	g, _ := s.Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	if got := words(g); !slices.Contains(got, "newWord") || got[0] != "newWord" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestTailBytes(t *testing.T) {
+	dir, h := setup(t)
+	path := filepath.Join(dir, "projects", "-work-mine", "mine.jsonl")
+	write(t, path, jsonl(t, msg("user", "oldWord"), msg("user", strings.Repeat("padding ", 20)), msg("user", "newWord")))
+	g, _ := New(Params{ConfigDir: dir, RelatedOnly: true, TailBytes: 200}).Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	if got := words(g); slices.Contains(got, "oldWord") || !slices.Contains(got, "newWord") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestGatherCanceled(t *testing.T) {
+	dir, h := setup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := New(Params{ConfigDir: dir}).Gather(ctx, h, &cmp.Context{Input: "x"}); err == nil {
+		t.Error("no error")
+	}
+}
+
+func TestPreview(t *testing.T) {
+	dir, h := setup(t)
+	path := filepath.Join(dir, "projects", "-work-mine", "mine.jsonl")
+	write(t, path, jsonl(t, msg("user", "a\nb\nc\ntargetWord\nd\ne\nf")))
+	s := New(Params{ConfigDir: dir, RelatedOnly: true, ContextLines: 2})
+	g, _ := s.Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	i := slices.Index(words(g), "targetWord")
+	if i < 0 {
+		t.Fatalf("got %q", words(g))
+	}
+	p, err := s.(cmp.Previewer).Preview(context.Background(), nil, cmp.DoneArgs{Item: g.Items[i]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"`session mine` /work/mine", "", "```", "b", "c", "targetWord", "d", "e", "```"}
+	if p.Kind != cmp.PreviewMarkdown || !slices.Equal(p.Contents, want) {
+		t.Errorf("got %q", p.Contents)
+	}
+}
+
+func TestSplitWords(t *testing.T) {
+	got := splitWords("Neovimの設定 goda-cmp a x- _under 1st foo-- 日本語")
+	want := []string{"Neovim", "goda-cmp", "under", "1st", "foo"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestPrefixStart(t *testing.T) {
+	for in, want := range map[string]int{"see rel": 4, "設定rel": len("設定"), "rel-": 0, "see ": 4, "": 0} {
+		if got := prefixStart(in); got != want {
+			t.Errorf("%q: got %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestCut(t *testing.T) {
+	l := cut(strings.Repeat("あ", 400))
+	if !strings.HasSuffix(l, "あ…") || len(l) > maxPreviewLine+len("…") {
+		t.Errorf("got %d bytes", len(l))
+	}
+}

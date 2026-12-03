@@ -1,0 +1,99 @@
+# goda-cmp-ext-claude-code.vim
+
+[日本語](README.ja.md)
+
+> [!NOTE]
+> goda-cmp.vim itself is under active development, so the API of this plugin
+> may change to follow it.
+
+A source for [goda-cmp.vim](https://github.com/Shougo/goda-cmp.vim) that
+completes the words of the [Claude Code](https://claude.com/claude-code)
+conversations running on your machine: the messages, the inputs of the tools
+(commands, paths) and their results.
+
+Claude Code draws on the alternate screen of the terminal, so what has
+scrolled off is not in the scrollback. A source that reads the panes of the
+terminal sees the visible part only. This source reads the transcripts of the
+sessions instead, and uses no feature of a terminal: it works in kitty,
+WezTerm, tmux or the terminal of Neovim alike.
+
+- Every running session is read. Those related to the editor come first: an
+  ancestor of the process of Neovim (Neovim opened as the external editor of
+  the prompt with `Ctrl-G`) and a descendant of it (Claude Code started in
+  the terminal of Neovim, as claudecode.nvim and claude-code.nvim do). The
+  others follow, the most recently written first.
+- The tail of each transcript is read (`TailBytes`), and the words are kept
+  until the transcript changes. Thinking is not read, as it is not shown in
+  the conversation either.
+- A word is a run of ASCII letters, digits, `_` and `-`, starting with a
+  letter or a digit, as in
+  [goda-cmp-ext-ripgrep.vim](https://github.com/delphinus/goda-cmp-ext-ripgrep.vim).
+  The candidate from `Neovimの設定` is `Neovim`, not the whole sentence.
+- The preview shows the lines around the word, with the name and the
+  directory of the session.
+
+## How the sessions are found
+
+A running session of Claude Code writes `sessions/<pid>.json` under its
+configuration directory (`$CLAUDE_CONFIG_DIR`, or `~/.claude`), with the id of
+the session and its working directory. The transcript is
+`projects/<project>/<session id>.jsonl`. The source reads the sessions whose
+process is alive.
+
+Neither file is a documented interface of Claude Code, and they may change.
+When they cannot be read, the source answers nothing.
+
+## Installation
+
+Install it with your plugin manager next to goda-cmp.vim. With
+`g:goda#workspace` (goda-pm.vim sets it), `goda#build()` builds your
+configuration with the installed plugin. Otherwise, add it to the Go module of
+your configuration:
+
+```sh
+go get github.com/delphinus/goda-cmp-ext-claude-code.vim
+```
+
+`ps` must be in `$PATH` (to find the sessions related to the editor).
+
+## Configuration
+
+In the `main.go` of your configuration:
+
+```go
+import (
+	"github.com/Shougo/goda-cmp.vim/cmp"
+
+	"github.com/delphinus/goda-cmp-ext-claude-code.vim/ext/source/claudecode"
+)
+
+func main() {
+	b := cmp.New()
+	// ...
+	b.AddSource(claudecode.New(claudecode.Params{}))
+	b.PatchGlobal(cmp.Config{
+		Sources: []string{"around", "buffer", "claude_code"},
+		SourceOptions: map[string]cmp.SourceOption{
+			"claude_code": {MinAutoCompleteLength: new(3)},
+		},
+	})
+	b.Main()
+}
+```
+
+### Params
+
+| Field | Default | Description |
+|---|---|---|
+| `ConfigDir` | `$CLAUDE_CONFIG_DIR`, or `"~/.claude"` | The configuration directory of Claude Code. |
+| `TailBytes` | `524288` (512 KiB) | How many bytes are read from the end of each transcript. |
+| `RelatedOnly` | `false` | Offer the words of the sessions related to the editor only. |
+| `ContextLines` | `2` | The lines shown above and below the word in the preview. |
+
+`claudecode.Data` in the UserData of each candidate has the name and the
+directory of the session, the path of the transcript and the line of the
+word.
+
+## License
+
+MIT, see LICENSE.
