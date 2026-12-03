@@ -84,19 +84,30 @@ func TestExtract(t *testing.T) {
 	}
 }
 
-func TestRelatives(t *testing.T) {
-	// 1 ← 10 ← 20 (the editor) ← 30 ← 40, and 10 ← 21 (a sibling).
-	parents := parsePs([]byte("  1 0\n 10 1\n 20 10\n 30 20\n 40 30\n 21 10\nbad line\n"))
-	got := relatives(parents, 20)
-	for _, pid := range []int{10, 30, 40} {
-		if !got[pid] {
-			t.Errorf("%d is not related: %v", pid, got)
+func TestParseStat(t *testing.T) {
+	for in, want := range map[string]int{
+		"123 (fish) S 45 123 123 0 -1": 45,
+		"123 (a (b) c) R 678 1 1":      678,
+		"123 (no fields)":              0,
+		"garbage":                      0,
+		"123 (bad ppid) S x 1":         0,
+	} {
+		got, ok := parseStat([]byte(in))
+		if got != want || ok != (want != 0) {
+			t.Errorf("%q: got %d %v, want %d", in, got, ok, want)
 		}
 	}
-	for _, pid := range []int{1, 20, 21} {
-		if got[pid] {
-			t.Errorf("%d is related: %v", pid, got)
-		}
+}
+
+func TestAncestors(t *testing.T) {
+	if ppid, ok := parentOf(context.Background(), os.Getpid()); !ok || ppid != os.Getppid() {
+		t.Fatalf("parentOf: got %d %v, want %d", ppid, ok, os.Getppid())
+	}
+	if a := ancestors(context.Background(), os.Getpid()); !a[os.Getppid()] || a[os.Getpid()] || a[1] {
+		t.Errorf("ancestors: %v", a)
+	}
+	if _, ok := parentOf(context.Background(), 1<<22+12345); ok {
+		t.Error("parentOf of no process")
 	}
 }
 
@@ -143,6 +154,19 @@ func setup(t *testing.T) (string, *cmptest.Host) {
 	return dir, h
 }
 
+// pidsHost answers the Vim variable g:goda_cmp_claude_code_pids with pids.
+type pidsHost struct {
+	*cmptest.Host
+	pids []any
+}
+
+func (h pidsHost) Eval(ctx context.Context, expr string) (any, error) {
+	if strings.Contains(expr, PidsVar) {
+		return h.pids, nil
+	}
+	return h.Host.Eval(ctx, expr)
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)
@@ -175,6 +199,13 @@ func TestGather(t *testing.T) {
 	}
 	if d := g.Items[2].UserData.(Data); d.Session != "session other" || d.Cwd != "/work/other" {
 		t.Errorf("data: %+v", d)
+	}
+
+	// A pid in g:goda_cmp_claude_code_pids makes pid 1 related. Both are
+	// related, so the newer one comes first.
+	g, _ = New(Params{ConfigDir: dir, RelatedOnly: true}).Gather(context.Background(), pidsHost{h, []any{int64(1)}}, &cmp.Context{Input: "x"})
+	if got, want := words(g), []string{"otherWord", "sharedWord", "relatedWord"}; !slices.Equal(got, want) {
+		t.Errorf("pids, related only: got %q, want %q", got, want)
 	}
 
 	g, _ = New(Params{ConfigDir: dir, RelatedOnly: true}).Gather(context.Background(), h, &cmp.Context{Input: "x"})

@@ -9,7 +9,7 @@
 
 Claude Code は端末の代替スクリーンに描画するので、画面から流れた分はスクロールバックに残らない。端末のペインを読むソースでは、いま見えている分しか取れない。このソースはセッションの会話ログを読み、端末の機能は使わないので、kitty・WezTerm・tmux・Neovim のターミナルのどれでも同じように動く。
 
-- 動いているセッションはすべて読む。エディタと関わりのあるセッションを先に並べる。Neovim のプロセスの祖先 (`Ctrl-G` でプロンプトの外部エディタとして開いた Neovim) と子孫 (claudecode.nvim や claude-code.nvim のように Neovim のターミナルで起動した Claude Code) がそれに当たる。残りは、新しく書かれたものから並べる。
+- 動いているセッションはすべて読む。エディタと関わりのあるセッションを先に並べる。Neovim のプロセスの祖先 (`Ctrl-G` でプロンプトの外部エディタとして開いた Neovim) と子孫 (claudecode.nvim や claude-code.nvim のように Neovim のターミナルで起動した Claude Code) がそれに当たる。別のペインのエディタは、`g:goda_cmp_claude_code_pids` で自分のセッションのプロセスを伝えられる (後述)。残りは、新しく書かれたものから並べる。
 - 会話ログは末尾だけを読み (`TailBytes`)、取り出した語は会話ログが変わるまで使い回す。thinking は会話の画面にも出ないので読まない。
 - 語は、英字か数字で始まる ASCII の英数字・`_`・`-` の連なり。[goda-cmp-ext-ripgrep.vim](https://github.com/delphinus/goda-cmp-ext-ripgrep.vim) と同じ。`Neovimの設定` から出る候補は文全体ではなく `Neovim` になる。
 - プレビューには、その語の前後の行を、セッションの名前とディレクトリと一緒に出す。
@@ -17,6 +17,8 @@ Claude Code は端末の代替スクリーンに描画するので、画面か�
 ## セッションの見つけ方
 
 Claude Code のセッションは、動いているあいだ設定ディレクトリ (`$CLAUDE_CONFIG_DIR`、無ければ `~/.claude`) の下に `sessions/<pid>.json` を書き、そこにセッションの id と作業ディレクトリが入っている。会話ログは `projects/<プロジェクト>/<セッションの id>.jsonl`。このソースは、プロセスが生きているセッションだけを読む。
+
+プロセスの親は、macOS では `sysctl`、Linux では `/proc/<pid>/stat` で OS から直接読む。ほかの Unix では `ps -o ppid= -p <pid>` (POSIX) を使い、結果を数秒のあいだ覚えておく。Windows ではセッションは読むが、エディタと関わりのあるものとしては扱わない。
 
 どちらのファイルも Claude Code の公開された仕様ではないので、変わることがある。読めないときは何も返さない。
 
@@ -28,7 +30,7 @@ Claude Code のセッションは、動いているあいだ設定ディレク�
 go get github.com/delphinus/goda-cmp-ext-claude-code.vim
 ```
 
-`ps` が `$PATH` にあること (エディタと関わりのあるセッションを探すのに使う)。
+macOS と Linux 以外の Unix では、`ps` が `$PATH` にあること (エディタと関わりのあるセッションを探すのに使う)。
 
 ## 設定
 
@@ -63,6 +65,23 @@ func main() {
 | `TailBytes` | `524288` (512 KiB) | 各会話ログを末尾から何バイト読むか。 |
 | `RelatedOnly` | `false` | エディタと関わりのあるセッションの語だけを出す。 |
 | `ContextLines` | `2` | プレビューで、語の上下に出す行数。 |
+
+### 別のペインのエディタのセッション
+
+端末の別のペインで Claude Code と並べて動かすエディタは、Claude Code の祖先でも子孫でもない。`g:goda_cmp_claude_code_pids` に、セッションのプロセス (か、それが動いているシェル) の pid を入れると、それらとその子孫をエディタと関わりのあるものとして扱う。kitty なら:
+
+```lua
+local id = "12" -- Claude Code の kitty のウィンドウ
+vim.system({ "kitten", "@", "ls", "--match", "id:" .. id }, { text = true }, function(r)
+  local ok, os_windows = pcall(vim.json.decode, r.stdout or "")
+  local w = ok and os_windows[1] and os_windows[1].tabs[1].windows[1]
+  if w then
+    vim.schedule(function()
+      vim.g.goda_cmp_claude_code_pids = { w.pid }
+    end)
+  end
+end)
+```
 
 各候補の UserData の `claudecode.Data` に、セッションの名前とディレクトリ、会話ログのパス、語のある行がある。
 

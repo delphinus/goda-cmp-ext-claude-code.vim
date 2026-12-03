@@ -20,8 +20,10 @@ WezTerm, tmux or the terminal of Neovim alike.
 - Every running session is read. Those related to the editor come first: an
   ancestor of the process of Neovim (Neovim opened as the external editor of
   the prompt with `Ctrl-G`) and a descendant of it (Claude Code started in
-  the terminal of Neovim, as claudecode.nvim and claude-code.nvim do). The
-  others follow, the most recently written first.
+  the terminal of Neovim, as claudecode.nvim and claude-code.nvim do). An
+  editor in another pane can name the processes of its sessions in
+  `g:goda_cmp_claude_code_pids` (see below). The others follow, the most
+  recently written first.
 - The tail of each transcript is read (`TailBytes`), and the words are kept
   until the transcript changes. Thinking is not read, as it is not shown in
   the conversation either.
@@ -40,6 +42,11 @@ the session and its working directory. The transcript is
 `projects/<project>/<session id>.jsonl`. The source reads the sessions whose
 process is alive.
 
+The parent of a process is read from the kernel: `sysctl` on macOS and
+`/proc/<pid>/stat` on Linux. The other systems of Unix run
+`ps -o ppid= -p <pid>` (POSIX), and keep the answer for a few seconds. On
+Windows, the sessions are read, but none is related to the editor.
+
 Neither file is a documented interface of Claude Code, and they may change.
 When they cannot be read, the source answers nothing.
 
@@ -54,7 +61,8 @@ your configuration:
 go get github.com/delphinus/goda-cmp-ext-claude-code.vim
 ```
 
-`ps` must be in `$PATH` (to find the sessions related to the editor).
+On a system of Unix other than macOS and Linux, `ps` must be in `$PATH` (to
+find the sessions related to the editor).
 
 ## Configuration
 
@@ -89,6 +97,26 @@ func main() {
 | `TailBytes` | `524288` (512 KiB) | How many bytes are read from the end of each transcript. |
 | `RelatedOnly` | `false` | Offer the words of the sessions related to the editor only. |
 | `ContextLines` | `2` | The lines shown above and below the word in the preview. |
+
+### The sessions of an editor in another pane
+
+An editor that runs beside Claude Code, in another pane of the terminal, is
+neither an ancestor nor a descendant of it. Set the pids of the processes of
+its sessions (or of the shells they run in) in `g:goda_cmp_claude_code_pids`:
+they and their descendants are related to the editor. With kitty:
+
+```lua
+local id = "12" -- the kitty window of Claude Code
+vim.system({ "kitten", "@", "ls", "--match", "id:" .. id }, { text = true }, function(r)
+  local ok, os_windows = pcall(vim.json.decode, r.stdout or "")
+  local w = ok and os_windows[1] and os_windows[1].tabs[1].windows[1]
+  if w then
+    vim.schedule(function()
+      vim.g.goda_cmp_claude_code_pids = { w.pid }
+    end)
+  end
+end)
+```
 
 `claudecode.Data` in the UserData of each candidate has the name and the
 directory of the session, the path of the transcript and the line of the

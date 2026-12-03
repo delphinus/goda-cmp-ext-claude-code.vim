@@ -24,24 +24,26 @@
 //
 // The sessions related to the editor come first: an ancestor of the process
 // of the editor (Neovim opened as the external editor of the prompt) and a
-// descendant of it (Claude Code started in the terminal of Neovim). The
-// others follow, the most recently written first.
+// descendant of it (Claude Code started in the terminal of Neovim). An editor
+// in another pane can name the processes of its sessions in the Vim variable
+// g:goda_cmp_claude_code_pids (a list of pids): they and their descendants
+// are related too. The others follow, the most recently written first.
+//
+// The parent of a process is read from the kernel (sysctl on macOS, /proc on
+// Linux), or from `ps -o ppid= -p <pid>` on the other systems of Unix. On
+// Windows, no session is related.
 package claudecode
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -85,12 +87,6 @@ type source struct {
 
 	pidOnce sync.Once
 	pid     int
-
-	// relatedMu guards isRelated: whether the process of a session is
-	// related to the editor. It does not change while the process lives,
-	// so ps runs only when a session not seen before appears.
-	relatedMu sync.Mutex
-	isRelated map[int]bool
 }
 
 // New returns the source "claude_code".
@@ -108,7 +104,7 @@ func New(p Params) cmp.Source {
 	if p.ContextLines <= 0 {
 		p.ContextLines = 2
 	}
-	return &source{p: p, cache: newTranscriptCache(), isRelated: map[int]bool{}}
+	return &source{p: p, cache: newTranscriptCache()}
 }
 
 func (*source) Name() string { return "claude_code" }
@@ -206,38 +202,69 @@ func (s *source) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (cmp.Ga
 	return g, nil
 }
 
+// PidsVar is the Vim variable in which an editor names the processes of its
+// sessions: they and their descendants are related to the editor.
+const PidsVar = "goda_cmp_claude_code_pids"
+
+// maxDepth bounds the walk to the ancestors of a process.
+const maxDepth = 64
+
 // markRelated sets session.related: whether the process of the session is
-// an ancestor or a descendant of the process of the editor.
+// an ancestor or a descendant of the process of the editor, or one of the
+// processes in g:goda_cmp_claude_code_pids or a descendant of them.
 func (s *source) markRelated(ctx context.Context, h sdk.Host, sessions []session) {
 	s.pidOnce.Do(func() {
 		if v, err := h.Call(ctx, "getpid"); err == nil {
 			s.pid = toInt(v)
 		}
 	})
-	if s.pid <= 0 {
+	roots := map[int]bool{}
+	if s.pid > 0 {
+		roots[s.pid] = true
+	}
+	if v, err := h.Eval(ctx, "get(g:, '"+PidsVar+"', [])"); err == nil {
+		if l, ok := v.([]any); ok {
+			for _, e := range l {
+				if pid := toInt(e); pid > 0 {
+					roots[pid] = true
+				}
+			}
+		}
+	}
+	if len(roots) == 0 {
 		return
 	}
-	s.relatedMu.Lock()
-	defer s.relatedMu.Unlock()
-	unknown := slices.ContainsFunc(sessions, func(se session) bool {
-		_, ok := s.isRelated[se.pid]
-		return !ok
-	})
-	if unknown {
-		out, err := exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=").Output()
-		if err != nil {
-			return
-		}
-		r := relatives(parsePs(out), s.pid)
-		// Forget the processes that have ended: a pid may be used again.
-		clear(s.isRelated)
-		for _, se := range sessions {
-			s.isRelated[se.pid] = r[se.pid]
-		}
+	var editorAncestors map[int]bool
+	if s.pid > 0 {
+		editorAncestors = ancestors(ctx, s.pid)
 	}
 	for i := range sessions {
-		sessions[i].related = s.isRelated[sessions[i].pid]
+		pid := sessions[i].pid
+		if editorAncestors[pid] || roots[pid] {
+			sessions[i].related = true
+			continue
+		}
+		for a := range ancestors(ctx, pid) {
+			if roots[a] {
+				sessions[i].related = true
+				break
+			}
+		}
 	}
+}
+
+// ancestors returns the ancestors of pid, without pid and init (1).
+func ancestors(ctx context.Context, pid int) map[int]bool {
+	r := map[int]bool{}
+	for range maxDepth {
+		ppid, ok := parentOf(ctx, pid)
+		if !ok || ppid <= 1 || r[ppid] {
+			break
+		}
+		r[ppid] = true
+		pid = ppid
+	}
+	return r
 }
 
 func toInt(v any) int {
@@ -252,47 +279,6 @@ func toInt(v any) int {
 		return int(n)
 	}
 	return 0
-}
-
-// parsePs reads the output of `ps -axo pid=,ppid=` into a map from a pid to
-// its parent.
-func parsePs(out []byte) map[int]int {
-	parents := map[int]int{}
-	for line := range strings.Lines(string(out)) {
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			continue
-		}
-		pid, err1 := strconv.Atoi(f[0])
-		ppid, err2 := strconv.Atoi(f[1])
-		if err1 == nil && err2 == nil {
-			parents[pid] = ppid
-		}
-	}
-	return parents
-}
-
-// relatives returns the ancestors and the descendants of pid.
-func relatives(parents map[int]int, pid int) map[int]bool {
-	r := map[int]bool{}
-	for p := parents[pid]; p > 1 && !r[p]; p = parents[p] {
-		r[p] = true
-	}
-	children := map[int][]int{}
-	for c, p := range parents {
-		children[p] = append(children[p], c)
-	}
-	queue := slices.Clone(children[pid])
-	for len(queue) > 0 {
-		c := queue[0]
-		queue = queue[1:]
-		if r[c] || c == pid {
-			continue
-		}
-		r[c] = true
-		queue = append(queue, children[c]...)
-	}
-	return r
 }
 
 type session struct {
@@ -364,13 +350,6 @@ func findSessions(configDir string) []session {
 		})
 	}
 	return ss
-}
-
-// alive reports whether the process exists. A session file of a process
-// that has ended may be left behind.
-func alive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 var notAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)
