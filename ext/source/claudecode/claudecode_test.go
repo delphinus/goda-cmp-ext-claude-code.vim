@@ -50,11 +50,13 @@ func conversation(t *testing.T) string {
 		msg("user", "promptWord from the user"),
 		msg("assistant", []any{map[string]any{"type": "thinking", "thinking": "thinkingWord"}}),
 		msg("assistant", []any{map[string]any{"type": "text", "text": "answerWord\nsecondLine"}}),
-		msg("assistant", []any{map[string]any{"type": "tool_use", "name": "Bash", "input": map[string]any{
+		map[string]any{"type": "ai-title", "aiTitle": "old title"},
+		map[string]any{"type": "ai-title", "aiTitle": "A title"},
+		msg("assistant", []any{map[string]any{"type": "tool_use", "id": "use1", "name": "Bash", "input": map[string]any{
 			"command":     "ls toolInputWord",
 			"description": "List files",
 		}}}),
-		msg("user", []any{map[string]any{"type": "tool_result", "content": "toolResultWord"}}),
+		msg("user", []any{map[string]any{"type": "tool_result", "tool_use_id": "use1", "content": "toolResultWord"}}),
 		msg("user", []any{map[string]any{"type": "tool_result", "content": []any{
 			map[string]any{"type": "text", "text": "blockResultWord"},
 			map[string]any{"type": "image", "source": "imageWord"},
@@ -63,7 +65,8 @@ func conversation(t *testing.T) string {
 }
 
 func TestExtract(t *testing.T) {
-	got := extract([]byte(conversation(t)))
+	x := extract([]byte(conversation(t)))
+	got := x.lines
 	want := []string{
 		"promptWord from the user",
 		"answerWord",
@@ -75,6 +78,21 @@ func TestExtract(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
+	}
+	tr := &transcript{tools: x.tools}
+	var who []string
+	for _, o := range x.origins {
+		who = append(who, tr.who(o))
+	}
+	wantWho := []string{"You", "Claude", "Claude", "input of Bash", "input of Bash", "result of Bash", "result of a tool"}
+	if !slices.Equal(who, wantWho) {
+		t.Errorf("who: got %q, want %q", who, wantWho)
+	}
+	if x.origins[1] != x.origins[2] || x.origins[2] == x.origins[3] {
+		t.Error("the lines of a block must share their origin, and only them")
+	}
+	if x.title != "A title" {
+		t.Errorf("title: got %q", x.title)
 	}
 }
 
@@ -382,20 +400,53 @@ func TestGatherCanceled(t *testing.T) {
 func TestPreview(t *testing.T) {
 	dir, h := setup(t)
 	path := filepath.Join(dir, "projects", "-work-mine", "mine.jsonl")
-	write(t, path, jsonl(t, msg("user", "a\nb\nc\ntargetWord\nd\ne\nf")))
+	at := func(m map[string]any, ts string) map[string]any {
+		m["timestamp"] = ts
+		return m
+	}
+	write(t, path, jsonl(t,
+		map[string]any{"type": "ai-title", "aiTitle": "Some work"},
+		at(msg("user", "before"), "2026-12-03T01:00:00Z"),
+		at(msg("assistant", []any{map[string]any{"type": "text", "text": "a\nb\nc\ntargetWord\nd\ne\nf"}}), "2026-12-03T01:02:00Z"),
+		at(msg("user", "after"), "2026-12-03T01:03:00Z"),
+	))
+	defer func(f func() time.Time) { now = f }(now)
+	now = func() time.Time { return time.Date(2026, 12, 3, 1, 5, 0, 0, time.UTC) }
 	s := New(Params{ConfigDir: dir, RelatedOnly: true, ContextLines: 2})
 	g, _ := s.Gather(context.Background(), h, &cmp.Context{Input: "x"})
-	i := slices.Index(words(g), "targetWord")
-	if i < 0 {
-		t.Fatalf("got %q", words(g))
+	preview := func(word string) []string {
+		t.Helper()
+		i := slices.Index(words(g), word)
+		if i < 0 {
+			t.Fatalf("got %q", words(g))
+		}
+		p, err := s.(cmp.Previewer).Preview(context.Background(), nil, cmp.DoneArgs{Item: g.Items[i]})
+		if err != nil || p.Kind != cmp.PreviewMarkdown {
+			t.Fatal(p, err)
+		}
+		return p.Contents
 	}
-	p, err := s.(cmp.Previewer).Preview(context.Background(), nil, cmp.DoneArgs{Item: g.Items[i]})
-	if err != nil {
-		t.Fatal(err)
+	clock := time.Date(2026, 12, 3, 1, 2, 0, 0, time.UTC).Local().Format("15:04")
+	want := []string{"**Some work**", "/work/mine · " + clock + " · Claude", "", "```text", "b", "c", "targetWord", "d", "e", "```"}
+	if got := preview("targetWord"); !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
-	want := []string{"`session mine` /work/mine", "", "```", "b", "c", "targetWord", "d", "e", "```"}
-	if p.Kind != cmp.PreviewMarkdown || !slices.Equal(p.Contents, want) {
-		t.Errorf("got %q", p.Contents)
+	// The lines of another message are left out.
+	if got := preview("after"); !slices.Equal(got[3:], []string{"```text", "after", "```"}) {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestFormatTime(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.Local)
+	for in, want := range map[time.Time]string{
+		time.Date(2026, 12, 3, 9, 5, 0, 0, time.Local):  "09:05",
+		time.Date(2026, 11, 30, 9, 5, 0, 0, time.Local): "11/30 09:05",
+		time.Date(2025, 12, 3, 9, 5, 0, 0, time.Local):  "2025-12-03 09:05",
+	} {
+		if got := formatTime(in, now); got != want {
+			t.Errorf("%v: got %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -415,9 +466,33 @@ func TestPrefixStart(t *testing.T) {
 	}
 }
 
-func TestCut(t *testing.T) {
-	l := cut(strings.Repeat("あ", 400))
-	if !strings.HasSuffix(l, "あ…") || len(l) > maxPreviewLine+len("…") {
-		t.Errorf("got %d bytes", len(l))
+func TestHead(t *testing.T) {
+	if got := head("short", 10); got != "short" {
+		t.Errorf("got %q", got)
+	}
+	if got := head(strings.Repeat("あ", 10), 9); got != "ああああ…" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestAround(t *testing.T) {
+	l := strings.Repeat("x ", 50) + "target-word " + strings.Repeat("y ", 50)
+	got := around(l, "target-word", 40)
+	if !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "…") || !strings.Contains(got, "target-word") || displayWidth(got) > 40 {
+		t.Errorf("got %q (%d)", got, displayWidth(got))
+	}
+	// The left side takes less than the right.
+	if i := strings.Index(got, "target"); i > 20 {
+		t.Errorf("got %q", got)
+	}
+	// Near the end, the left side takes the room the right does not use.
+	got = around(strings.Repeat("あ", 50)+"word", "word", 30)
+	if !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "word") || displayWidth(got) > 30 || displayWidth(got) < 28 {
+		t.Errorf("got %q (%d)", got, displayWidth(got))
+	}
+	// A whole word is found, not a part of another.
+	got = around("wordy "+strings.Repeat("z", 60)+" word "+strings.Repeat("z", 60), "word", 30)
+	if !strings.Contains(got, " word ") {
+		t.Errorf("got %q", got)
 	}
 }

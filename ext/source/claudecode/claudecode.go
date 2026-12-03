@@ -44,6 +44,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -426,16 +427,32 @@ type wordAt struct {
 	line int
 }
 
+// origin is where a run of lines of the text came from: a block of a
+// message, such as a text, the input of a tool or its result.
+type origin struct {
+	// who is "You", "Claude" or the name of a tool.
+	who string
+	// result is true for the result of a tool, whose name is found by useID.
+	result bool
+	useID  string
+	time   time.Time
+}
+
 type transcript struct {
 	size    int64
 	modTime time.Time
 	// consumed is the offset after the last complete line read. Claude Code
 	// only appends to a transcript, so the next read starts here.
 	consumed int64
-	// lines are the lines of the text, the oldest first, and textBytes their
-	// total length.
+	// lines are the lines of the text, the oldest first, origins where each
+	// came from, and textBytes their total length.
 	lines     []string
+	origins   []*origin
 	textBytes int
+	// title is the title of the conversation that Claude Code gives it.
+	title string
+	// tools are the names of the tools used, by the id of the use.
+	tools map[string]string
 
 	once  sync.Once
 	words []wordAt
@@ -521,20 +538,26 @@ func appendTail(f *os.File, old *transcript, size int64, l limits) (*transcript,
 	}
 	// A line being written has no newline yet; read it next time.
 	end := bytes.LastIndexByte(data, '\n') + 1
-	t := &transcript{consumed: old.consumed + int64(end)}
-	t.lines = slices.Clone(old.lines)
-	t.textBytes = old.textBytes
-	for _, tl := range extract(data[:end]) {
-		t.lines = append(t.lines, tl)
-		t.textBytes += len(tl)
+	x := extract(data[:end])
+	t := &transcript{
+		consumed:  old.consumed + int64(end),
+		lines:     append(slices.Clone(old.lines), x.lines...),
+		origins:   append(slices.Clone(old.origins), x.origins...),
+		textBytes: old.textBytes + x.textBytes,
+		title:     firstNonEmpty(x.title, old.title),
+		tools:     maps.Clone(old.tools),
 	}
+	if t.tools == nil {
+		t.tools = map[string]string{}
+	}
+	maps.Copy(t.tools, x.tools)
 	// Drop the oldest lines beyond the limit.
 	drop := 0
 	for drop < len(t.lines)-1 && t.textBytes-len(t.lines[drop]) >= l.text {
 		t.textBytes -= len(t.lines[drop])
 		drop++
 	}
-	t.lines = t.lines[drop:]
+	t.lines, t.origins = t.lines[drop:], t.origins[drop:]
 	return t, nil
 }
 
@@ -542,14 +565,20 @@ func appendTail(f *os.File, old *transcript, size int64, l limits) (*transcript,
 // text are found, or l.scan bytes are read. Lines that carry no text (images,
 // requests to the API, attachments) are skipped without being counted.
 func readBackwards(f *os.File, size int64, l limits) (*transcript, error) {
-	var groups [][]string // the text of each line of the transcript, the newest first
+	var groups []*extracted // the text of each line of the transcript, the newest first
+	title := ""
+	tools := map[string]string{}
 	text := 0
 	add := func(line []byte) {
-		if tl := extractLine(line); len(tl) > 0 {
-			groups = append(groups, tl)
-			for _, s := range tl {
-				text += len(s)
-			}
+		x := newExtracted()
+		x.addLine(line)
+		if title == "" {
+			title = x.title
+		}
+		maps.Copy(tools, x.tools)
+		if len(x.lines) > 0 {
+			groups = append(groups, x)
+			text += x.textBytes
 		}
 	}
 	pos := size
@@ -598,88 +627,129 @@ func readBackwards(f *os.File, size int64, l limits) (*transcript, error) {
 	if pos == 0 && len(carry) > 0 && text < l.text {
 		add(carry)
 	}
-	t := &transcript{consumed: max(consumed, 0), textBytes: text}
+	t := &transcript{consumed: max(consumed, 0), textBytes: text, title: title, tools: tools}
 	for i := len(groups) - 1; i >= 0; i-- {
-		t.lines = append(t.lines, groups[i]...)
+		t.lines = append(t.lines, groups[i].lines...)
+		t.origins = append(t.origins, groups[i].origins...)
 	}
 	return t, nil
 }
 
 type entry struct {
-	Type    string `json:"type"`
-	Message *struct {
+	Type      string    `json:"type"`
+	AITitle   string    `json:"aiTitle"`
+	Timestamp time.Time `json:"timestamp"`
+	Message   *struct {
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
 }
 
 type block struct {
-	Type    string          `json:"type"`
-	Text    string          `json:"text"`
-	Input   json.RawMessage `json:"input"`
-	Content json.RawMessage `json:"content"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+	ToolUseID string          `json:"tool_use_id"`
+	Content   json.RawMessage `json:"content"`
 }
 
 var (
 	markerAssistant = []byte(`"type":"assistant"`)
 	markerUser      = []byte(`"type":"user"`)
+	markerTitle     = []byte(`"type":"ai-title"`)
 )
 
-// extractLine returns the lines of the text of a line of a transcript that
-// is shown in the conversation: the messages, the inputs of the tools and
-// their results. Thinking is left out, as it is not shown either, and so are
-// images.
-func extractLine(line []byte) []string {
+// extracted is the text taken from lines of a transcript.
+type extracted struct {
+	lines     []string
+	origins   []*origin
+	textBytes int
+	title     string
+	tools     map[string]string
+}
+
+func newExtracted() *extracted {
+	return &extracted{tools: map[string]string{}}
+}
+
+// extract returns the text of the lines of a transcript.
+func extract(data []byte) *extracted {
+	x := newExtracted()
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		x.addLine(line)
+	}
+	return x
+}
+
+// addLine adds the text of a line of a transcript that is shown in the
+// conversation: the messages, the inputs of the tools and their results.
+// Thinking is left out, as it is not shown either, and so are images. A line
+// with the title of the conversation sets the title.
+func (x *extracted) addLine(line []byte) {
 	// Some lines carry the whole system prompt; look before decoding.
-	if !bytes.Contains(line, markerAssistant) && !bytes.Contains(line, markerUser) {
-		return nil
+	isTitle := bytes.Contains(line, markerTitle)
+	if !isTitle && !bytes.Contains(line, markerAssistant) && !bytes.Contains(line, markerUser) {
+		return
 	}
 	var e entry
-	if json.Unmarshal(line, &e) != nil || e.Message == nil || (e.Type != "assistant" && e.Type != "user") {
-		return nil
+	if json.Unmarshal(line, &e) != nil {
+		return
 	}
-	var lines []string
-	for _, t := range appendContent(nil, e.Message.Content) {
-		for l := range strings.Lines(t) {
-			if l = strings.TrimRight(l, "\r\n"); strings.TrimSpace(l) != "" {
-				lines = append(lines, l)
-			}
+	switch {
+	case e.Type == "ai-title":
+		if e.AITitle != "" {
+			x.title = e.AITitle
 		}
+	case e.Message != nil && (e.Type == "assistant" || e.Type == "user"):
+		who := "You"
+		if e.Type == "assistant" {
+			who = "Claude"
+		}
+		x.addContent(e.Message.Content, origin{who: who, time: e.Timestamp})
 	}
-	return lines
 }
 
-// extract returns the lines of the text of the lines of a transcript.
-func extract(data []byte) []string {
-	var lines []string
-	for line := range bytes.SplitSeq(data, []byte("\n")) {
-		lines = append(lines, extractLine(line)...)
-	}
-	return lines
-}
-
-func appendContent(texts []string, raw json.RawMessage) []string {
+// addContent adds the text of the content of a message.
+func (x *extracted) addContent(raw json.RawMessage, o origin) {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return append(texts, s)
+		x.addText(&o, s)
+		return
 	}
 	var blocks []block
 	if json.Unmarshal(raw, &blocks) != nil {
-		return texts
+		return
 	}
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
-			texts = append(texts, b.Text)
+			x.addText(&o, b.Text)
 		case "tool_use":
+			if b.ID != "" && b.Name != "" {
+				x.tools[b.ID] = b.Name
+			}
 			var v any
 			if json.Unmarshal(b.Input, &v) == nil {
-				texts = appendStrings(texts, v)
+				x.addText(&origin{who: b.Name, time: o.time}, appendStrings(nil, v)...)
 			}
 		case "tool_result":
-			texts = appendContent(texts, b.Content)
+			x.addContent(b.Content, origin{result: true, useID: b.ToolUseID, time: o.time})
 		}
 	}
-	return texts
+}
+
+// addText adds the lines of texts, which come from o.
+func (x *extracted) addText(o *origin, texts ...string) {
+	for _, t := range texts {
+		for l := range strings.Lines(t) {
+			if l = strings.TrimRight(l, "\r\n"); strings.TrimSpace(l) != "" {
+				x.lines = append(x.lines, l)
+				x.origins = append(x.origins, o)
+				x.textBytes += len(l)
+			}
+		}
+	}
 }
 
 // appendStrings appends the strings in a decoded JSON value, such as the
@@ -705,10 +775,16 @@ func appendStrings(texts []string, v any) []string {
 	return texts
 }
 
-// maxPreviewLine cuts a long line of the preview.
-const maxPreviewLine = 500
+// previewWidth is the width of a line of the preview, in display cells. The
+// line of the word is cut around the word, the others at the end.
+const previewWidth = 100
 
-// Preview shows the lines around the place where the word was found.
+// now is time.Now, replaced in the tests.
+var now = time.Now
+
+// Preview shows the title of the conversation, where and when the word was
+// said and by whom, and the lines around it in the same message or the same
+// input or result of a tool.
 func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Preview, error) {
 	d, ok := a.Item.UserData.(Data)
 	if !ok {
@@ -718,18 +794,70 @@ func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Pre
 	if t == nil || d.Line >= len(t.lines) {
 		return cmp.Preview{}, nil
 	}
-	header := "`" + d.Session + "`"
+	o := t.origins[d.Line]
+	var meta []string
 	if d.Cwd != "" {
-		header += " " + tildify(d.Cwd)
+		meta = append(meta, tildify(d.Cwd))
 	}
-	contents := []string{header, "", "```"}
-	from := max(d.Line-s.p.ContextLines, 0)
-	to := min(d.Line+s.p.ContextLines, len(t.lines)-1)
-	for _, l := range t.lines[from : to+1] {
-		contents = append(contents, cut(l))
+	if !o.time.IsZero() {
+		meta = append(meta, formatTime(o.time, now()))
+	}
+	if w := t.who(o); w != "" {
+		meta = append(meta, w)
+	}
+	contents := []string{"**" + firstNonEmpty(t.title, d.Session) + "**"}
+	if len(meta) > 0 {
+		contents = append(contents, strings.Join(meta, " · "))
+	}
+	contents = append(contents, "", "```text")
+	from, to := d.Line, d.Line
+	for from > 0 && d.Line-from < s.p.ContextLines && t.origins[from-1] == o {
+		from--
+	}
+	for to < len(t.lines)-1 && to-d.Line < s.p.ContextLines && t.origins[to+1] == o {
+		to++
+	}
+	for i := from; i <= to; i++ {
+		// A tab takes more than the one cell it is counted as.
+		l := strings.ReplaceAll(t.lines[i], "\t", "    ")
+		if i == d.Line {
+			contents = append(contents, around(l, a.Item.Word, previewWidth))
+		} else {
+			contents = append(contents, head(l, previewWidth))
+		}
 	}
 	contents = append(contents, "```")
 	return cmp.Preview{Kind: cmp.PreviewMarkdown, Contents: contents}, nil
+}
+
+// who tells who said the text from o: "You", "Claude", the input of a tool
+// or its result.
+func (t *transcript) who(o *origin) string {
+	switch {
+	case o.result:
+		if name := t.tools[o.useID]; name != "" {
+			return "result of " + name
+		}
+		return "result of a tool"
+	case o.who == "You" || o.who == "Claude":
+		return o.who
+	case o.who != "":
+		return "input of " + o.who
+	}
+	return ""
+}
+
+// formatTime formats t in the local time zone, leaving out the date of today
+// and the year of this year.
+func formatTime(t, now time.Time) string {
+	t, now = t.Local(), now.Local()
+	switch {
+	case t.Year() == now.Year() && t.YearDay() == now.YearDay():
+		return t.Format("15:04")
+	case t.Year() == now.Year():
+		return t.Format("1/2 15:04")
+	}
+	return t.Format("2006-01-02 15:04")
 }
 
 func tildify(p string) string {
@@ -739,15 +867,98 @@ func tildify(p string) string {
 	return p
 }
 
-func cut(l string) string {
-	if len(l) <= maxPreviewLine {
+// cellWidth is the width of r in display cells, 2 for the wide characters of
+// East Asia (roughly).
+func cellWidth(r rune) int {
+	switch {
+	case r < 0x1100:
+		return 1
+	case r <= 0x115f, r >= 0x2e80 && r <= 0xa4cf, r >= 0xac00 && r <= 0xd7a3,
+		r >= 0xf900 && r <= 0xfaff, r >= 0xfe30 && r <= 0xfe4f, r >= 0xff00 && r <= 0xff60,
+		r >= 0xffe0 && r <= 0xffe6, r >= 0x1f300 && r <= 0x1f64f, r >= 0x1f900 && r <= 0x1f9ff,
+		r >= 0x20000 && r <= 0x3fffd:
+		return 2
+	}
+	return 1
+}
+
+func displayWidth(s string) int {
+	n := 0
+	for _, r := range s {
+		n += cellWidth(r)
+	}
+	return n
+}
+
+// head cuts l to width cells, marking the cut with "…".
+func head(l string, width int) string {
+	if displayWidth(l) <= width {
 		return l
 	}
-	n := maxPreviewLine
-	for n > 0 && !utf8.RuneStart(l[n]) {
-		n--
+	n := 0
+	for i, r := range l {
+		if n+cellWidth(r) > width-1 {
+			return l[:i] + "…"
+		}
+		n += cellWidth(r)
 	}
-	return l[:n] + "…"
+	return l
+}
+
+// around cuts l to width cells around the first place of word, marking the
+// cuts with "…".
+func around(l, word string, width int) string {
+	if displayWidth(l) <= width {
+		return l
+	}
+	start := -1
+	for _, m := range wordRe.FindAllStringIndex(l, -1) {
+		if strings.TrimRight(l[m[0]:m[1]], "-") == word {
+			start = m[0]
+			break
+		}
+	}
+	if start < 0 {
+		start = strings.Index(l, word)
+	}
+	if start < 0 {
+		return head(l, width)
+	}
+	end := start + len(word)
+	// Give the room left to both sides, the left a third of it: what follows
+	// the word tells more about it.
+	room := width - 2 - displayWidth(word)
+	left := l[:start]
+	if w := displayWidth(left); w > room/3 {
+		keep := room / 3
+		if rest := displayWidth(l[end:]); rest < room-keep {
+			keep = room - rest
+		}
+		if w > keep {
+			n := 0
+			i := len(left)
+			for i > 0 {
+				r, size := utf8.DecodeLastRuneInString(left[:i])
+				if n+cellWidth(r) > keep {
+					break
+				}
+				n += cellWidth(r)
+				i -= size
+			}
+			left = "…" + left[i:]
+		}
+	}
+	return left + word + head(l[end:], width-displayWidth(left)-displayWidth(word))
+}
+
+// firstNonEmpty returns the first of ss that is not empty.
+func firstNonEmpty(ss ...string) string {
+	for _, s := range ss {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 var (

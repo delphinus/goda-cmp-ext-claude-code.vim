@@ -37,8 +37,11 @@ WezTerm, tmux or the terminal of Neovim alike.
   letter or a digit, as in
   [goda-cmp-ext-ripgrep.vim](https://github.com/delphinus/goda-cmp-ext-ripgrep.vim).
   The candidate from `Neovimの設定` is `Neovim`, not the whole sentence.
-- The preview shows the lines around the word, with the name and the
-  directory of the session.
+- The preview shows the title that Claude Code gives the conversation, the
+  directory, when the word was said and by whom (you, Claude, or the input
+  or the result of which tool), and the lines around the word. They are
+  taken from the same message (the same input or result of a tool) only. A
+  long line is cut around the word.
 
 ## How the sessions are found
 
@@ -103,7 +106,7 @@ func main() {
 | `TextBytes` | `262144` (256 KiB) | How much text is kept from each transcript. Lines with no text are not counted. |
 | `ScanBytes` | `33554432` (32 MiB) | How far from the end a transcript is read to find `TextBytes` of the text, counted by reads of 1 MiB. |
 | `RelatedOnly` | `false` | Offer the words of the sessions related to the editor only. |
-| `ContextLines` | `2` | The lines shown above and below the word in the preview. |
+| `ContextLines` | `2` | The lines shown above and below the word in the preview, within the same message. |
 | `RelatedScoreOffset` | `0` | Added to the score of the words of the sessions related to the editor, by a post filter that sorts all the candidates together (`sorterglobal` of [goda-cmp-ext-fuzzy.vim](https://github.com/delphinus/goda-cmp-ext-fuzzy.vim) reads `ScoreOffset()` of the UserData). Without it, the order within this source is lost once the candidates are sorted by how well they match. |
 
 ### The sessions of an editor in another pane
