@@ -138,6 +138,60 @@ end)
 directory of the session, the path of the transcript and the line of the
 word.
 
+## The source "claude_files"
+
+The package has a second source, `claude_files`. It completes the path after
+an `@` with the candidates Claude Code shows for it, so that a prompt written
+in Neovim (`Ctrl-G`, or an editor in another pane) gets the same `@`
+completion as Claude Code.
+
+- It runs the command of `fileSuggestion` in the settings of Claude Code
+  (`settings.json` in the configuration directory) the same way Claude Code
+  does: the query as JSON on the standard input, a path per line on the
+  standard output, in that order. Without `fileSuggestion`, it answers
+  nothing: the file search built in Claude Code cannot be reproduced. A
+  command for it is
+  [claude-file-suggest](https://github.com/delphinus/claude-file-suggest).
+- It answers in an editor writing a prompt: when a session of Claude Code is
+  an ancestor of Neovim (`Ctrl-G`), is in `$CLAUDE_PID`, or is named in
+  `g:goda_cmp_claude_code_pids` (or is a descendant of them). A session
+  started in the terminal of Neovim does not count: the `@` of the other
+  buffers is not written for Claude Code. It also answers in the buffers
+  named in `MemoryFiles` (`CLAUDE.md`, where `@path` imports a file).
+- The command runs in the working directory of the session, read from the
+  last lines of its transcript (where the session is now, after a `cd` or a
+  worktree), or in the one of Neovim without a session.
+- A path with a space is put as `@"…"`, which Claude Code reads as one path.
+- `FileData` in the UserData has the absolute path and when the file was put
+  there (ctime), for a menu that shows the time.
+
+```go
+b.AddSource(claudecode.NewFiles(claudecode.FilesParams{}))
+b.PatchGlobal(cmp.Config{
+	Sources: []string{"around", "buffer", "claude_files"},
+	SourceOptions: map[string]cmp.SourceOption{
+		// Asked only after an @. The command has narrowed and sorted the
+		// candidates, so no matcher or sorter.
+		"claude_files": {
+			ForceCompletionPattern: claudecode.FilesForceCompletionPattern,
+			MinAutoCompleteLength:  new(1000),
+			Matchers:               []string{},
+			Sorters:                []string{},
+		},
+	},
+})
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `ConfigDir` | `$CLAUDE_CONFIG_DIR`, or `"~/.claude"` | The configuration directory of Claude Code. |
+| `MemoryFiles` | `CLAUDE.md`, `CLAUDE.local.md` | The names of the buffers where the source answers without a session. |
+| `Timeout` | 5 seconds | How long the command is waited for, as Claude Code waits. |
+
+Another source that completes after `@` (the mentions of blink-cmp-git, for
+instance) shows its candidates together. Leave `@` out of its trigger in an
+editor writing a prompt if it gets in the way.
+
 ## License
 
 MIT, see LICENSE.

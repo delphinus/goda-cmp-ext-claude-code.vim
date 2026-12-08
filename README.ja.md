@@ -87,6 +87,41 @@ end)
 
 各候補の UserData の `claudecode.Data` に、セッションの名前とディレクトリ、会話ログのパス、語のある行がある。
 
+## ソース "claude_files"
+
+このパッケージには 2 つめのソース `claude_files` がある。`@` の後ろのパスを、Claude Code がそこで出すのと同じ候補で補完する。Neovim で書くプロンプト (`Ctrl-G` や別のペインのエディタ) でも、Claude Code と同じ `@` の補完が使える。
+
+- Claude Code の設定 (設定ディレクトリの `settings.json`) の `fileSuggestion` のコマンドを、Claude Code と同じ形で呼ぶ。標準入力に入力を JSON で渡し、標準出力の 1 行を 1 つのパスとして、その順に並べる。`fileSuggestion` が無ければ何も返さない。Claude Code の内蔵のファイル検索は再現できないため。このためのコマンドに [claude-file-suggest](https://github.com/delphinus/claude-file-suggest) がある。
+- プロンプトを書いているエディタでだけ出す。Claude Code のセッションが Neovim の祖先 (`Ctrl-G`) のとき、`$CLAUDE_PID` のとき、`g:goda_cmp_claude_code_pids` に挙げられているとき (またはその子孫のとき) がそれに当たる。Neovim のターミナルで起動したセッションは数えない。ほかのバッファの `@` は Claude Code に宛てたものではないため。`MemoryFiles` の名前のバッファ (`@パス` でファイルを読み込ませる `CLAUDE.md`) でも出す。
+- コマンドはセッションの作業ディレクトリで動かす。会話ログの最後のほうの行から読むので、`cd` や worktree で移ったあとの場所になる。セッションが無ければ Neovim の作業ディレクトリで動かす。
+- 空白を含むパスは `@"…"` の形で入れる。Claude Code はこれを 1 つのパスとして読む。
+- UserData の `FileData` には、絶対パスとファイルがそこに置かれた時刻 (ctime) が入っている。時刻を出すメニューのため。
+
+```go
+b.AddSource(claudecode.NewFiles(claudecode.FilesParams{}))
+b.PatchGlobal(cmp.Config{
+	Sources: []string{"around", "buffer", "claude_files"},
+	SourceOptions: map[string]cmp.SourceOption{
+		// @ の後でだけ呼ぶ。候補はコマンドが絞り込んで並べたものなので、
+		// matcher も sorter も掛けない。
+		"claude_files": {
+			ForceCompletionPattern: claudecode.FilesForceCompletionPattern,
+			MinAutoCompleteLength:  new(1000),
+			Matchers:               []string{},
+			Sorters:                []string{},
+		},
+	},
+})
+```
+
+| フィールド | 既定 | 説明 |
+|---|---|---|
+| `ConfigDir` | `$CLAUDE_CONFIG_DIR`、無ければ `"~/.claude"` | Claude Code の設定ディレクトリ。 |
+| `MemoryFiles` | `CLAUDE.md`、`CLAUDE.local.md` | セッションが無くても出すバッファの名前。 |
+| `Timeout` | 5 秒 | コマンドを待つ長さ。Claude Code が待つ長さと同じ。 |
+
+`@` の後で補完するほかのソース (blink-cmp-git のメンションなど) があると、候補が一緒に出る。邪魔なら、プロンプトを書くエディタではそちらの起点から `@` を外す。
+
 ## ライセンス
 
 MIT。LICENSE を参照。
