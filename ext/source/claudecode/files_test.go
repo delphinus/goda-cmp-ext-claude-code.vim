@@ -104,6 +104,33 @@ func TestFilesGather(t *testing.T) {
 	}
 }
 
+// A session that has sent no message yet has no transcript, and the
+// source answers for it in the directory of the session.
+func TestFilesNewSession(t *testing.T) {
+	t.Setenv("CLAUDE_PID", "")
+	dir := t.TempDir()
+	filesSetup(t, dir)
+	cwd := t.TempDir()
+	write(t, filepath.Join(dir, "sessions", "new.json"), string(must(json.Marshal(map[string]any{
+		"pid": os.Getpid(), "sessionId": "new", "cwd": cwd,
+	}))))
+	h := pidsHost{&cmptest.Host{Funcs: map[string]func(...any) (any, error){
+		"getpid": func(...any) (any, error) { return int64(1 << 22), nil },
+	}}, []any{int64(os.Getpid())}}
+	s := NewFiles(FilesParams{ConfigDir: dir})
+	c := &cmp.Context{Input: "@"}
+	if got := s.(*filesSource).CompletePosition(context.Background(), h, c); got != len("@") {
+		t.Fatalf("CompletePosition = %d", got)
+	}
+	g, err := s.Gather(context.Background(), h, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := words(g); !slices.Equal(got, []string{cwd, "fixed.txt"}) {
+		t.Errorf("words = %v", got)
+	}
+}
+
 // Without a session of a prompt, the source answers in CLAUDE.md only.
 func TestFilesMemoryFiles(t *testing.T) {
 	t.Setenv("CLAUDE_PID", "")

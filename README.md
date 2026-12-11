@@ -160,7 +160,9 @@ completion as Claude Code.
   named in `MemoryFiles` (`CLAUDE.md`, where `@path` imports a file).
 - The command runs in the working directory of the session, read from the
   last lines of its transcript (where the session is now, after a `cd` or a
-  worktree), or in the one of Neovim without a session.
+  worktree), or in the one of Neovim without a session. A session that has
+  sent no message yet has no transcript, and the directory in its file under
+  `sessions/` is used.
 - A path with a space is put as `@"…"`, which Claude Code reads as one path.
 - `FileData` in the UserData has the absolute path and when the file was put
   there (ctime), for a menu that shows the time.

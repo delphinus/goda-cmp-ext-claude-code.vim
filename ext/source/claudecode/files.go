@@ -146,6 +146,8 @@ func (s *filesSource) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (c
 // of the session of the prompt ("" to use the one of the editor).
 func (s *filesSource) target(ctx context.Context, h sdk.Host, bufnr int) (string, bool) {
 	if ss := s.promptSession(ctx, h); ss != nil {
+		// A session that has sent no message yet has no transcript: its
+		// directory is the one in the file of the session.
 		cwd := lastCwd(ss.transcript)
 		if cwd == "" {
 			cwd = ss.cwd
