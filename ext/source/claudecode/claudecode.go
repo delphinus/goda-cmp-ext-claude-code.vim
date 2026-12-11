@@ -161,7 +161,7 @@ func (s *source) preload() {
 	if s.p.RelatedOnly {
 		return
 	}
-	s.read(context.Background(), findSessions(s.p.ConfigDir))
+	s.read(context.Background(), withTranscript(findSessions(s.p.ConfigDir)))
 }
 
 // read returns the transcripts of sessions, read and split into words at once
@@ -251,7 +251,7 @@ func (s *source) GatherStream(ctx context.Context, h sdk.Host, c *cmp.Context, e
 
 func (s *source) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (cmp.Gathered, error) {
 	g := cmp.Gathered{Start: prefixStart(c.Input)}
-	sessions := findSessions(s.p.ConfigDir)
+	sessions := withTranscript(findSessions(s.p.ConfigDir))
 	if len(sessions) == 0 {
 		return g, nil
 	}
@@ -424,7 +424,8 @@ type sessionFile struct {
 	Name      string `json:"name"`
 }
 
-// findSessions returns the running sessions that have a transcript.
+// findSessions returns the running sessions. The transcript of a session
+// is "" until its first message: Claude Code writes the transcript then.
 func findSessions(configDir string) []session {
 	files, _ := filepath.Glob(filepath.Join(configDir, "sessions", "*.json"))
 	var ss []session
@@ -437,24 +438,20 @@ func findSessions(configDir string) []session {
 		if json.Unmarshal(b, &sf) != nil || sf.Pid <= 0 || sf.SessionID == "" || !alive(sf.Pid) {
 			continue
 		}
-		path := findTranscript(configDir, sf.SessionID, sf.Cwd)
-		if path == "" {
-			continue
+		se := session{pid: sf.Pid, id: sf.SessionID, cwd: sf.Cwd, name: sf.Name}
+		if path := findTranscript(configDir, sf.SessionID, sf.Cwd); path != "" {
+			if st, err := os.Stat(path); err == nil {
+				se.transcript, se.modTime = path, st.ModTime()
+			}
 		}
-		st, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		ss = append(ss, session{
-			pid:        sf.Pid,
-			id:         sf.SessionID,
-			cwd:        sf.Cwd,
-			name:       sf.Name,
-			transcript: path,
-			modTime:    st.ModTime(),
-		})
+		ss = append(ss, se)
 	}
 	return ss
+}
+
+// withTranscript returns the sessions that have a transcript.
+func withTranscript(ss []session) []session {
+	return slices.DeleteFunc(ss, func(se session) bool { return se.transcript == "" })
 }
 
 var notAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)

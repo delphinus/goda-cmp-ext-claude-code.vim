@@ -93,7 +93,7 @@ end)
 
 - Claude Code の設定 (設定ディレクトリの `settings.json`) の `fileSuggestion` のコマンドを、Claude Code と同じ形で呼ぶ。標準入力に入力を JSON で渡し、標準出力の 1 行を 1 つのパスとして、その順に並べる。`fileSuggestion` が無ければ何も返さない。Claude Code の内蔵のファイル検索は再現できないため。このためのコマンドに [claude-file-suggest](https://github.com/delphinus/claude-file-suggest) がある。
 - プロンプトを書いているエディタでだけ出す。Claude Code のセッションが Neovim の祖先 (`Ctrl-G`) のとき、`$CLAUDE_PID` のとき、`g:goda_cmp_claude_code_pids` に挙げられているとき (またはその子孫のとき) がそれに当たる。Neovim のターミナルで起動したセッションは数えない。ほかのバッファの `@` は Claude Code に宛てたものではないため。`MemoryFiles` の名前のバッファ (`@パス` でファイルを読み込ませる `CLAUDE.md`) でも出す。
-- コマンドはセッションの作業ディレクトリで動かす。会話ログの最後のほうの行から読むので、`cd` や worktree で移ったあとの場所になる。セッションが無ければ Neovim の作業ディレクトリで動かす。
+- コマンドはセッションの作業ディレクトリで動かす。会話ログの最後のほうの行から読むので、`cd` や worktree で移ったあとの場所になる。まだメッセージを 1 通も送っていないセッションには会話ログが無いので、`sessions/` の下のファイルにある作業ディレクトリを使う。セッションが無ければ Neovim の作業ディレクトリで動かす。
 - 空白を含むパスは `@"…"` の形で入れる。Claude Code はこれを 1 つのパスとして読む。
 - UserData の `FileData` には、絶対パスとファイルがそこに置かれた時刻 (ctime) が入っている。時刻を出すメニューのため。
 
