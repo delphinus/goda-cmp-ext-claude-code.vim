@@ -52,7 +52,9 @@ const FilesForceCompletionPattern = `(?:^|\s)@\S*`
 var mention = regexp.MustCompile(`(?:^|\s)@(\S*)$`)
 
 // promptCacheTime is how long the session of a prompt is kept: it is looked
-// for on every keystroke after an @.
+// for on every keystroke after an @. Only a session found is kept: Claude
+// Code writes the file of a session a few seconds after it starts, and the
+// editor may be opened with it.
 const promptCacheTime = 2 * time.Second
 
 type filesSource struct {
@@ -62,6 +64,7 @@ type filesSource struct {
 	mu       sync.Mutex
 	cachedAt time.Time
 	prompt   *session
+	named    bool
 }
 
 // NewFiles returns the source "claude_files", which completes the path after
@@ -145,7 +148,8 @@ func (s *filesSource) Gather(ctx context.Context, h sdk.Host, c *cmp.Context) (c
 // target tells whether the source answers in the buffer, and the directory
 // of the session of the prompt ("" to use the one of the editor).
 func (s *filesSource) target(ctx context.Context, h sdk.Host, bufnr int) (string, bool) {
-	if ss := s.promptSession(ctx, h); ss != nil {
+	ss, named := s.promptSession(ctx, h)
+	if ss != nil {
 		// A session that has sent no message yet has no transcript: its
 		// directory is the one in the file of the session.
 		cwd := lastCwd(ss.transcript)
@@ -153,6 +157,12 @@ func (s *filesSource) target(ctx context.Context, h sdk.Host, bufnr int) (string
 			cwd = ss.cwd
 		}
 		return cwd, true
+	}
+	if named {
+		// The editor names the process of a session, but Claude Code has not
+		// written the file of the session yet (it does a few seconds after
+		// it starts): answer in the directory of the editor.
+		return "", true
 	}
 	v, err := h.Call(ctx, "bufname", bufnr)
 	if err != nil {
@@ -168,12 +178,13 @@ func (s *filesSource) target(ctx context.Context, h sdk.Host, bufnr int) (string
 // of them (an editor in another pane). A session started in the terminal of
 // Neovim (a descendant of the editor) is not counted: the @ of the other
 // buffers of the editor is not written for Claude Code. When there are
-// some, the most recently written comes first.
-func (s *filesSource) promptSession(ctx context.Context, h sdk.Host) *session {
+// some, the most recently written comes first. named tells whether
+// $CLAUDE_PID or g:goda_cmp_claude_code_pids names a process.
+func (s *filesSource) promptSession(ctx context.Context, h sdk.Host) (ss *session, named bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if time.Since(s.cachedAt) < promptCacheTime {
-		return s.prompt
+		return s.prompt, s.named
 	}
 	s.rel.pidOnce.Do(func() {
 		if v, err := h.Call(ctx, "getpid"); err == nil {
@@ -211,12 +222,11 @@ func (s *filesSource) promptSession(ctx context.Context, h sdk.Host) *session {
 		}
 	}
 	sortSessions(found)
-	s.prompt = nil
-	if len(found) > 0 {
-		s.prompt = &found[0]
+	if len(found) == 0 {
+		return nil, len(roots) > 0
 	}
-	s.cachedAt = time.Now()
-	return s.prompt
+	s.prompt, s.named, s.cachedAt = &found[0], len(roots) > 0, time.Now()
+	return s.prompt, s.named
 }
 
 // lastCwdBytes is how far from the end a transcript is read for its last
