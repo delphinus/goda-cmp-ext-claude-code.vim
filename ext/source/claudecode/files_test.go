@@ -182,13 +182,53 @@ func TestPromptSessionSkipsDescendants(t *testing.T) {
 		"getpid": func(...any) (any, error) { return int64(os.Getppid()), nil },
 	}}
 	s := NewFiles(FilesParams{ConfigDir: dir}).(*filesSource)
-	if ss := s.promptSession(context.Background(), h); ss != nil {
-		t.Errorf("promptSession = %+v; want nil", ss)
+	if ss, named := s.promptSession(context.Background(), h); ss != nil || named {
+		t.Errorf("promptSession = %+v, %v; want nil, false", ss, named)
 	}
 	// Named in g:goda_cmp_claude_code_pids, it counts.
 	s = NewFiles(FilesParams{ConfigDir: dir}).(*filesSource)
-	if ss := s.promptSession(context.Background(), pidsHost{h, []any{int64(os.Getpid())}}); ss == nil || ss.id != "child" {
-		t.Errorf("with the pid named: %+v", ss)
+	if ss, named := s.promptSession(context.Background(), pidsHost{h, []any{int64(os.Getpid())}}); ss == nil || ss.id != "child" || !named {
+		t.Errorf("with the pid named: %+v, %v", ss, named)
+	}
+}
+
+// Claude Code writes the file of a session a few seconds after it starts,
+// and the editor may be opened with it. Until then, the source answers in
+// the directory of the editor when the editor names the process of the
+// session, and it finds the session as soon as the file is written.
+func TestFilesBeforeSessionFile(t *testing.T) {
+	t.Setenv("CLAUDE_PID", "")
+	dir := t.TempDir()
+	filesSetup(t, dir)
+	editorCwd, sessionCwd := t.TempDir(), t.TempDir()
+	h := pidsHost{&cmptest.Host{Funcs: map[string]func(...any) (any, error){
+		"getpid":  func(...any) (any, error) { return int64(1 << 22), nil },
+		"bufname": func(...any) (any, error) { return "/tmp/prompt.md", nil },
+		"getcwd":  func(...any) (any, error) { return editorCwd, nil },
+	}}, []any{int64(os.Getpid())}}
+	s := NewFiles(FilesParams{ConfigDir: dir})
+	ctx := context.Background()
+	c := &cmp.Context{Input: "@"}
+	gather := func() []string {
+		t.Helper()
+		if got := s.(*filesSource).CompletePosition(ctx, h, c); got != len("@") {
+			t.Fatalf("CompletePosition = %d", got)
+		}
+		g, err := s.Gather(ctx, h, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return words(g)
+	}
+	if got := gather(); !slices.Equal(got, []string{editorCwd, "fixed.txt"}) {
+		t.Errorf("before the file: words = %v", got)
+	}
+	write(t, filepath.Join(dir, "sessions", "new.json"), string(must(json.Marshal(map[string]any{
+		"pid": os.Getpid(), "sessionId": "new", "cwd": sessionCwd,
+	}))))
+	// Right after, within promptCacheTime.
+	if got := gather(); !slices.Equal(got, []string{sessionCwd, "fixed.txt"}) {
+		t.Errorf("after the file: words = %v", got)
 	}
 }
 

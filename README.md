@@ -158,6 +158,10 @@ completion as Claude Code.
   started in the terminal of Neovim does not count: the `@` of the other
   buffers is not written for Claude Code. It also answers in the buffers
   named in `MemoryFiles` (`CLAUDE.md`, where `@path` imports a file).
+  Claude Code writes the file of a session under `sessions/` a few seconds
+  after it starts. Until then, an editor that names a process in
+  `$CLAUDE_PID` or `g:goda_cmp_claude_code_pids` is still taken as writing a
+  prompt, and the command runs in the directory of Neovim.
 - The command runs in the working directory of the session, read from the
   last lines of its transcript (where the session is now, after a `cd` or a
   worktree), or in the one of Neovim without a session. A session that has
