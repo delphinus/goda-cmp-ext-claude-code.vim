@@ -47,6 +47,12 @@ WezTerm, tmux or the terminal of Neovim alike.
   long line is cut around the word. In the preview window of pum.vim, the
   Lua bundled with the plugin draws it with treesitter and conceals the
   markup (`**` and the ` ``` ` lines).
+- In Neovim with pum.vim, the lines are cut to the width of the preview
+  window, so that they take a row each even when the window is narrow. They
+  are cut at a space, or with
+  [budoux.lua](https://github.com/delphinus/budoux.lua) installed, between
+  the phrases of a sentence written without spaces, not in the middle of a
+  word. Elsewhere they are cut to 60 cells.
 
 ## How the sessions are found
 
