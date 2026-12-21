@@ -53,6 +53,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Shougo/goda-cmp.vim/cmp"
@@ -828,11 +829,23 @@ func appendStrings(texts []string, v any) []string {
 	return texts
 }
 
-// previewWidth is the width of a line of the preview, in display cells. The
-// line of the word is cut around the word, the others at the end. pum.vim
-// makes the preview window a third of the screen wide at most, and a long line
-// would take several of its few rows.
+// previewWidth is the width of a line of the preview, in display cells, when
+// the editor does not tell the width of the preview window (see layout). The
+// line of the word is cut around the word, the others at the end: a long line
+// would take several of the few rows of the window.
 const previewWidth = 60
+
+// minPreviewWidth is the narrowest width the lines are cut to.
+const minPreviewWidth = 10
+
+// cropBytes is how much of a long line is looked at around the place it is
+// cut: a line of a tool result can be very long, and the editor splits what
+// it is sent into phrases (see layout).
+const cropBytes = 1024
+
+// layoutExpr asks the editor for the width of the preview window and the
+// phrases of the texts (lua/goda_cmp_claude_code/preview.lua).
+const layoutExpr = "require'goda_cmp_claude_code.preview'.layout(_A)"
 
 // renderCommand draws the preview with treesitter and conceals the markup
 // (lua/goda_cmp_claude_code/preview.lua). pum.vim runs it in the preview
@@ -847,7 +860,7 @@ var now = time.Now
 // message or the same input or result of a tool. The preview window can be
 // a few rows high (half the screen at most in pum.vim), so the title takes a
 // line only.
-func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Preview, error) {
+func (s *source) Preview(ctx context.Context, h sdk.Host, a cmp.DoneArgs) (cmp.Preview, error) {
 	d, ok := a.Item.UserData.(Data)
 	if !ok {
 		return cmp.Preview{}, nil
@@ -857,17 +870,17 @@ func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Pre
 		return cmp.Preview{}, nil
 	}
 	o := t.origins[d.Line]
-	header := []string{"**" + escapeMarkdown(firstNonEmpty(t.title, d.Session)) + "**"}
+	title := firstNonEmpty(t.title, d.Session)
+	var rest []string
 	if w := t.who(o); w != "" {
-		header = append(header, w)
+		rest = append(rest, w)
 	}
 	if !o.time.IsZero() {
-		header = append(header, formatTime(o.time, now()))
+		rest = append(rest, formatTime(o.time, now()))
 	}
 	if d.Cwd != "" {
-		header = append(header, escapeMarkdown(tildify(d.Cwd)))
+		rest = append(rest, tildify(d.Cwd))
 	}
-	contents := []string{strings.Join(header, " · "), "```text"}
 	from, to := d.Line, d.Line
 	for from > 0 && d.Line-from < s.p.ContextLines && t.origins[from-1] == o {
 		from--
@@ -875,13 +888,37 @@ func (s *source) Preview(_ context.Context, _ sdk.Host, a cmp.DoneArgs) (cmp.Pre
 	for to < len(t.lines)-1 && to-d.Line < s.p.ContextLines && t.origins[to+1] == o {
 		to++
 	}
+	// The lines, a tab taking more than the one cell it is counted as, and a
+	// long line cropped around where it is cut.
+	texts := []string{title}
 	for i := from; i <= to; i++ {
-		// A tab takes more than the one cell it is counted as.
 		l := strings.ReplaceAll(t.lines[i], "\t", "    ")
 		if i == d.Line {
-			contents = append(contents, around(l, a.Item.Word, previewWidth))
+			l = cropAround(l, a.Item.Word)
 		} else {
-			contents = append(contents, head(l, previewWidth))
+			l = cropHead(l)
+		}
+		texts = append(texts, l)
+	}
+	width, cuts := s.layout(ctx, h, texts)
+
+	// The header takes a line: the title gives up the room the rest needs,
+	// down to half the line.
+	tail := strings.Join(rest, " · ")
+	if tail != "" {
+		tail = " · " + tail
+	}
+	title = cut(title, max(width-displayWidth(tail), width/2), cuts[0])
+	header := "**" + escapeMarkdown(title) + "**"
+	if tail != "" {
+		header += escapeMarkdown(cut(tail, width-displayWidth(title), cutsOf(tail, nil)))
+	}
+	contents := []string{header, "```text"}
+	for i, l := range texts[1:] {
+		if from+i == d.Line {
+			contents = append(contents, around(l, a.Item.Word, width, cuts[i+1]))
+		} else {
+			contents = append(contents, cut(l, width, cuts[i+1]))
 		}
 	}
 	contents = append(contents, "```")
@@ -953,39 +990,157 @@ func displayWidth(s string) int {
 	return n
 }
 
+// layout asks the editor how to lay out the lines of the preview: the width
+// of the preview window, and for each of texts the byte offsets where a line
+// may be cut (see cutsOf). Without an editor, or when it cannot tell, the
+// width is previewWidth and the lines are cut at the spaces only.
+func (s *source) layout(ctx context.Context, h sdk.Host, texts []string) (int, [][]int) {
+	width := previewWidth
+	var phrases []any
+	if h != nil {
+		if v, err := h.Call(ctx, "luaeval", layoutExpr, texts); err == nil {
+			if m, ok := v.(map[string]any); ok {
+				if n := toInt(m["width"]); n > 0 {
+					width = max(n, minPreviewWidth)
+				}
+				phrases, _ = m["phrases"].([]any)
+			}
+		}
+	}
+	cuts := make([][]int, len(texts))
+	for i, text := range texts {
+		var ps []any
+		if i < len(phrases) {
+			ps, _ = phrases[i].([]any)
+		}
+		cuts[i] = cutsOf(text, ps)
+	}
+	return width, cuts
+}
+
+// cutsOf returns the byte offsets of text where a line may be cut, in
+// order: the boundaries of phrases (budoux.lua splits a sentence of a
+// language without spaces into them; their concatenation is text), and both
+// sides of a space.
+func cutsOf(text string, phrases []any) []int {
+	set := map[int]bool{}
+	n, joined := 0, ""
+	for _, p := range phrases {
+		ps, ok := p.(string)
+		if !ok {
+			joined = ""
+			break
+		}
+		n += len(ps)
+		joined += ps
+		set[n] = true
+	}
+	if joined != text {
+		clear(set)
+	}
+	for i, r := range text {
+		if unicode.IsSpace(r) {
+			set[i] = true
+			set[i+utf8.RuneLen(r)] = true
+		}
+	}
+	cuts := make([]int, 0, len(set))
+	for i := range set {
+		if i > 0 && i < len(text) {
+			cuts = append(cuts, i)
+		}
+	}
+	slices.Sort(cuts)
+	return cuts
+}
+
+// cropHead keeps the start of a long line, which is all of it that a line
+// cut at the end shows.
+func cropHead(l string) string {
+	if len(l) <= cropBytes {
+		return l
+	}
+	i := cropBytes
+	for i > 0 && !utf8.RuneStart(l[i]) {
+		i--
+	}
+	return l[:i]
+}
+
+// cropAround keeps the part of a long line around the first place of word.
+func cropAround(l, word string) string {
+	if len(l) <= 2*cropBytes {
+		return l
+	}
+	start := wordIndex(l, word)
+	if start < 0 {
+		return cropHead(l)
+	}
+	from, to := max(start-cropBytes, 0), min(start+len(word)+cropBytes, len(l))
+	for from > 0 && !utf8.RuneStart(l[from]) {
+		from--
+	}
+	for to < len(l) && !utf8.RuneStart(l[to]) {
+		to--
+	}
+	return l[from:to]
+}
+
+// wordIndex returns the byte offset of the first place of word in l as a
+// whole word, else as a part of one, else -1.
+func wordIndex(l, word string) int {
+	for _, m := range wordRe.FindAllStringIndex(l, -1) {
+		if strings.TrimRight(l[m[0]:m[1]], "-") == word {
+			return m[0]
+		}
+	}
+	return strings.Index(l, word)
+}
+
 // head cuts l to width cells, marking the cut with "…".
-func head(l string, width int) string {
+func head(l string, width int) string { return cut(l, width, nil) }
+
+// cut cuts l to width cells, marking the cut with "…". It cuts at one of
+// cuts (byte offsets, in order) when one keeps two thirds of the width, so
+// that a word or a phrase is not cut in the middle.
+func cut(l string, width int, cuts []int) string {
 	if displayWidth(l) <= width {
 		return l
 	}
-	n := 0
+	if width < 1 {
+		return ""
+	}
+	end, n := len(l), 0
 	for i, r := range l {
 		if n+cellWidth(r) > width-1 {
-			return l[:i] + "…"
+			end = i
+			break
 		}
 		n += cellWidth(r)
 	}
-	return l
+	for j := len(cuts) - 1; j >= 0; j-- {
+		c := cuts[j]
+		if c > end {
+			continue
+		}
+		if kept := strings.TrimRightFunc(l[:c], unicode.IsSpace); kept != "" && 3*displayWidth(kept) >= 2*(width-1) {
+			return kept + "…"
+		}
+		break
+	}
+	return l[:end] + "…"
 }
 
 // around cuts l to width cells around the first place of word, marking the
-// cuts with "…".
-func around(l, word string, width int) string {
+// cuts with "…", at one of cuts (byte offsets of l, in order) when it does
+// not give up much (see cut).
+func around(l, word string, width int, cuts []int) string {
 	if displayWidth(l) <= width {
 		return l
 	}
-	start := -1
-	for _, m := range wordRe.FindAllStringIndex(l, -1) {
-		if strings.TrimRight(l[m[0]:m[1]], "-") == word {
-			start = m[0]
-			break
-		}
-	}
+	start := wordIndex(l, word)
 	if start < 0 {
-		start = strings.Index(l, word)
-	}
-	if start < 0 {
-		return head(l, width)
+		return cut(l, width, cuts)
 	}
 	end := start + len(word)
 	// Give the room left to both sides, the left a third of it: what follows
@@ -1008,10 +1163,28 @@ func around(l, word string, width int) string {
 				n += cellWidth(r)
 				i -= size
 			}
+			// Start at a cut instead when it keeps two thirds of the room.
+			for _, c := range cuts {
+				if c < i {
+					continue
+				}
+				if c < start {
+					if kept := strings.TrimLeftFunc(left[c:], unicode.IsSpace); 3*displayWidth(kept) >= 2*keep {
+						i = start - len(kept)
+					}
+				}
+				break
+			}
 			left = "…" + left[i:]
 		}
 	}
-	return left + word + head(l[end:], width-displayWidth(left)-displayWidth(word))
+	var after []int
+	for _, c := range cuts {
+		if c > end {
+			after = append(after, c-end)
+		}
+	}
+	return left + word + cut(l[end:], width-displayWidth(left)-displayWidth(word), after)
 }
 
 // firstNonEmpty returns the first of ss that is not empty.

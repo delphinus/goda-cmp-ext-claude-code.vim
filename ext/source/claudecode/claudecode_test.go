@@ -3,6 +3,7 @@ package claudecode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -483,7 +484,7 @@ func TestHead(t *testing.T) {
 
 func TestAround(t *testing.T) {
 	l := strings.Repeat("x ", 50) + "target-word " + strings.Repeat("y ", 50)
-	got := around(l, "target-word", 40)
+	got := around(l, "target-word", 40, nil)
 	if !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "…") || !strings.Contains(got, "target-word") || displayWidth(got) > 40 {
 		t.Errorf("got %q (%d)", got, displayWidth(got))
 	}
@@ -492,13 +493,106 @@ func TestAround(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 	// Near the end, the left side takes the room the right does not use.
-	got = around(strings.Repeat("あ", 50)+"word", "word", 30)
+	got = around(strings.Repeat("あ", 50)+"word", "word", 30, nil)
 	if !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "word") || displayWidth(got) > 30 || displayWidth(got) < 28 {
 		t.Errorf("got %q (%d)", got, displayWidth(got))
 	}
 	// A whole word is found, not a part of another.
-	got = around("wordy "+strings.Repeat("z", 60)+" word "+strings.Repeat("z", 60), "word", 30)
+	got = around("wordy "+strings.Repeat("z", 60)+" word "+strings.Repeat("z", 60), "word", 30, nil)
 	if !strings.Contains(got, " word ") {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestCut(t *testing.T) {
+	text := "許可リストに足してもらうよう申請する"
+	cuts := cutsOf(text, []any{"許可リストに", "足して", "もらうよう申請する"})
+	// Cut at the end of a phrase, not in the middle of 足して.
+	if got, want := cut(text, 16, cuts), "許可リストに…"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// Without phrases, in the middle.
+	if got, want := cut(text, 16, nil), "許可リストに足…"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// A cut that would give up more than a third of the width is not used.
+	l := "abcdefghijklmnopqrstuvwxyz0123456789 x"
+	if got, want := cut(l, 20, cutsOf(l, nil)), "abcdefghijklmnopqrs…"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// Without phrases, a line is cut at a space.
+	l = "the quick brown fox jumps over the lazy dog"
+	if got, want := cut(l, 22, cutsOf(l, nil)), "the quick brown fox…"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestCutsOf(t *testing.T) {
+	if got, want := cutsOf("ab cd", []any{"ab", " cd"}), []int{2, 3}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got, want := cutsOf("あいうえお", []any{"あい", "うえお"}), []int{len("あい")}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	// Phrases that are not the text are not used.
+	if got := cutsOf("あいうえお", []any{"あい", "うえ"}); len(got) != 0 {
+		t.Errorf("got %v", got)
+	}
+}
+
+func TestAroundCuts(t *testing.T) {
+	l := "文章が続いていて、そのあとで targetWord というものについて説明している"
+	phrases := []any{"文章が", "続いていて、", "そのあとで", " targetWord ", "というものに", "ついて", "説明している"}
+	// The right side ends at the end of a phrase.
+	if got, want := around(l, "targetWord", 36, cutsOf(l, phrases)), "…あとで targetWord というものに…"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got, want := around(l, "targetWord", 36, nil), "…あとで targetWord というものについ…"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestPreviewLayout(t *testing.T) {
+	dir, h := setup(t)
+	path := filepath.Join(dir, "projects", "-work-mine", "mine.jsonl")
+	line := "前置きの文章がここに長く続いていて、そのあとで targetWord というものについて説明している"
+	write(t, path, jsonl(t,
+		map[string]any{"type": "ai-title", "aiTitle": "とても長いタイトルの会話でプレビューの幅には収まらない"},
+		msg("assistant", []any{map[string]any{"type": "text", "text": line}}),
+	))
+	var sent []string
+	h.Funcs["luaeval"] = func(args ...any) (any, error) {
+		if args[0] != layoutExpr {
+			t.Errorf("got %v", args[0])
+		}
+		sent, _ = args[1].([]string)
+		return map[string]any{"width": int64(30)}, nil
+	}
+	s := New(Params{ConfigDir: dir, RelatedOnly: true})
+	g, _ := s.Gather(context.Background(), h, &cmp.Context{Input: "x"})
+	i := slices.Index(words(g), "targetWord")
+	if i < 0 {
+		t.Fatalf("got %q", words(g))
+	}
+	p, err := s.(cmp.Previewer).Preview(context.Background(), h, cmp.DoneArgs{Item: g.Items[i]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 2 || sent[1] != line {
+		t.Errorf("sent %q", sent)
+	}
+	unescape := strings.NewReplacer(`\`, "", "**", "")
+	for _, l := range p.Contents {
+		if w := displayWidth(unescape.Replace(l)); w > 30 {
+			t.Errorf("%q is %d cells wide", l, w)
+		}
+	}
+	if !strings.Contains(p.Contents[2], "targetWord") {
+		t.Errorf("got %q", p.Contents)
+	}
+	// An editor that cannot tell leaves the width as it was.
+	h.Funcs["luaeval"] = func(...any) (any, error) { return nil, errors.New("no lua") }
+	if w, _ := s.(*source).layout(context.Background(), h, []string{"x"}); w != previewWidth {
+		t.Errorf("got %d", w)
 	}
 }
